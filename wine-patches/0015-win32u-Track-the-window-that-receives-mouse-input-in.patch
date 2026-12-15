@@ -1,0 +1,94 @@
+From 98ee9d237ce4a875ad9ece297634931006c41fb2 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:16:06 +0100
+Subject: [PATCH 15/36] win32u: Track the window that receives mouse input in
+ TrackMouseEvent.
+
+On Windows, mouse hover and leave tracking follow the window that gets
+the mouse messages: the window found by hit-testing (WM_NCHITTEST), or
+the capture window while another window holds the capture. Wine's
+get_mouse_window() used window_from_point() without hit-testing and
+ignored the capture, so:
+
+- a window that covers more than it shows and answers HTTRANSPARENT
+  outside its visible part was still taken as under the cursor. After
+  SOLIDWORKS' heads-up View Orientation flyout was opened, the toolbar
+  never got WM_MOUSELEAVE and its balloon tooltip stayed on screen;
+- while a flyout or menu held the capture, the window under it still
+  got WM_MOUSEHOVER. SOLIDWORKS' graphics area then showed a balloon
+  tooltip under the open flyout that no WM_MOUSELEAVE ever hid.
+
+Sending WM_NCHITTEST from the tracking code is not what Windows does
+(test_TrackMouseEvent checks that TrackMouseEvent() sends none), so
+instead get_mouse_window() now:
+
+- treats a capture held by another window as the window under the
+  mouse, as process_mouse_message() does;
+- uses the window of the last mouse message, which process_mouse_message()
+  found with WM_NCHITTEST, when the cursor has not moved since.
+
+The result is only returned when it is the tracked window or one of its
+children, as window_from_point() scoped to the tracked window did, so
+TrackMouseEvent() still posts WM_MOUSELEAVE at once when the mouse is
+elsewhere.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a889fdb4706202a2fb8673a41ab08310b0e0b9e8)
+---
+ dlls/win32u/input.c | 31 +++++++++++++++++++++++++++----
+ 1 file changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index 96e4d88..5da28e0 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -1790,22 +1790,45 @@ static void check_mouse_leave( HWND hwnd, int hittest, struct mouse_tracking_inf
+     }
+ }
+ 
++/* return the window under the mouse, if it is hwnd or one of its children */
+ static HWND get_mouse_window( HWND hwnd, INT *hittest, POINT *ret_pos, struct mouse_tracking_info *tracking )
+ {
+     POINT pos;
+     HWND ret;
+ 
+     NtUserGetCursorPos( &pos );
+-    ret = window_from_point( hwnd, pos, hittest, FALSE );
+-    if (ret && ret == tracking->last_mouse_message_hwnd)
++
++    if ((ret = get_capture()) && ret != hwnd)
+     {
++        /* mouse input goes to the capture window, as in process_mouse_message() */
++        *hittest = HTCLIENT;
++        *ret_pos = pos;
++        if (!is_child( hwnd, ret )) ret = 0;
++    }
++    else if (tracking->last_mouse_message_hwnd && tracking->last_mouse_message_pos.x == pos.x &&
++             tracking->last_mouse_message_pos.y == pos.y)
++    {
++        /* the cursor hasn't moved since the last mouse message, which was routed with
++         * WM_NCHITTEST: trust it, window_from_point() below doesn't hit-test and can't
++         * see through windows that answer HTTRANSPARENT */
++        ret = tracking->last_mouse_message_hwnd;
+         *hittest = tracking->last_mouse_message_hittest;
+         *ret_pos = tracking->last_mouse_message_pos;
++        if (ret != hwnd && !is_child( hwnd, ret )) ret = 0;
+     }
+     else
+     {
+-        tracking->last_mouse_message_hwnd = NULL;
+-        *ret_pos = pos;
++        ret = window_from_point( hwnd, pos, hittest, FALSE );
++        if (ret && ret == tracking->last_mouse_message_hwnd)
++        {
++            *hittest = tracking->last_mouse_message_hittest;
++            *ret_pos = tracking->last_mouse_message_pos;
++        }
++        else
++        {
++            tracking->last_mouse_message_hwnd = NULL;
++            *ret_pos = pos;
++        }
+     }
+     TRACE( "point %s hwnd %p hittest %d\n", wine_dbgstr_point(&pos), ret, *hittest );
+     return ret;

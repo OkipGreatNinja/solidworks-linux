@@ -1,0 +1,96 @@
+From a5ba2ba237ef429d80902dae2e20bd8b4ec24f3a Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:40:20 +0100
+Subject: [PATCH 35/36] wininet/tests: Use a dedicated domain in the
+ InternetSetCookieEx2 test.
+
+test_complicated_cookie leaves A, C, E and I cookies on .example.com,
+which are correctly returned together with the cookies set by the
+InternetSetCookieEx2 test when it used hosts under example.com.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/wininet/tests/internet.c | 24 ++++++++++++------------
+ 1 file changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/dlls/wininet/tests/internet.c b/dlls/wininet/tests/internet.c
+index dc5e944..68c98fc 100644
+--- a/dlls/wininet/tests/internet.c
++++ b/dlls/wininet/tests/internet.c
+@@ -832,7 +832,7 @@ static void test_InternetSetCookieEx2(void)
+     }
+ 
+     memset(&cookie, 0, sizeof(cookie));
+-    res = pInternetSetCookieEx2(L"http://cookie2.example.com/", NULL, NULL, 0, &state);
++    res = pInternetSetCookieEx2(L"http://www.cookie2test.org/", NULL, NULL, 0, &state);
+     ok(res == ERROR_INVALID_PARAMETER, "got %lu\n", res);
+     cookie.pwszName = (WCHAR *)L"A";
+     cookie.pwszValue = (WCHAR *)L"b";
+@@ -841,56 +841,56 @@ static void test_InternetSetCookieEx2(void)
+ 
+     /* session cookie */
+     state = 0xdeadbeef;
+-    res = pInternetSetCookieEx2(L"http://cookie2.example.com/dir/page", &cookie, NULL, 0, &state);
++    res = pInternetSetCookieEx2(L"http://www.cookie2test.org/dir/page", &cookie, NULL, 0, &state);
+     ok(res == ERROR_SUCCESS, "got %lu\n", res);
+     ok(state == COOKIE_STATE_ACCEPT, "state %lu\n", state);
+ 
+     size = ARRAY_SIZE(buf);
+-    ret = InternetGetCookieW(L"http://cookie2.example.com/dir/x", NULL, buf, &size);
++    ret = InternetGetCookieW(L"http://www.cookie2test.org/dir/x", NULL, buf, &size);
+     ok(ret, "InternetGetCookieW failed: %lu\n", GetLastError());
+     ok(!wcscmp(buf, L"A=b"), "got %s\n", wine_dbgstr_w(buf));
+ 
+     /* no path given: the URL's directory is used */
+     size = ARRAY_SIZE(buf);
+-    ret = InternetGetCookieW(L"http://cookie2.example.com/", NULL, buf, &size);
++    ret = InternetGetCookieW(L"http://www.cookie2test.org/", NULL, buf, &size);
+     ok(!ret && GetLastError() == ERROR_NO_MORE_ITEMS, "got %d (%lu)\n", ret, GetLastError());
+ 
+     /* domain and path attributes, HTTP only cookie */
+     cookie.pwszName = (WCHAR *)L"C";
+     cookie.pwszValue = (WCHAR *)L"d";
+-    cookie.pwszDomain = (WCHAR *)L".example.com";
++    cookie.pwszDomain = (WCHAR *)L".cookie2test.org";
+     cookie.pwszPath = (WCHAR *)L"/";
+     cookie.dwFlags = INTERNET_COOKIE_HTTPONLY;
+-    res = pInternetSetCookieEx2(L"http://cookie2.example.com/dir/page", &cookie, NULL, 0, &state);
++    res = pInternetSetCookieEx2(L"http://www.cookie2test.org/dir/page", &cookie, NULL, 0, &state);
+     ok(res == ERROR_SUCCESS, "got %lu\n", res);
+     ok(state == COOKIE_STATE_ACCEPT, "state %lu\n", state);
+ 
+     size = ARRAY_SIZE(buf);
+-    ret = InternetGetCookieW(L"http://other.example.com/", NULL, buf, &size);
++    ret = InternetGetCookieW(L"http://other.cookie2test.org/", NULL, buf, &size);
+     ok(!ret && GetLastError() == ERROR_NO_MORE_ITEMS, "got %d (%lu)\n", ret, GetLastError());
+ 
+     size = ARRAY_SIZE(buf);
+-    ret = pInternetGetCookieExW(L"http://other.example.com/", NULL, buf, &size, INTERNET_COOKIE_HTTPONLY, NULL);
++    ret = pInternetGetCookieExW(L"http://other.cookie2test.org/", NULL, buf, &size, INTERNET_COOKIE_HTTPONLY, NULL);
+     ok(ret, "InternetGetCookieExW failed: %lu\n", GetLastError());
+     ok(!wcscmp(buf, L"C=d"), "got %s\n", wine_dbgstr_w(buf));
+ 
+     /* domain that doesn't match the URL */
+     cookie.pwszDomain = (WCHAR *)L"example.org";
+-    res = pInternetSetCookieEx2(L"http://cookie2.example.com/", &cookie, NULL, 0, &state);
++    res = pInternetSetCookieEx2(L"http://www.cookie2test.org/", &cookie, NULL, 0, &state);
+     ok(res != ERROR_SUCCESS, "got %lu\n", res);
+ 
+     /* expiry in the past deletes the cookie */
+-    cookie.pwszDomain = (WCHAR *)L"example.com";
++    cookie.pwszDomain = (WCHAR *)L"cookie2test.org";
+     cookie.dwFlags = INTERNET_COOKIE_HTTPONLY;
+     st.wYear = 2000; st.wMonth = 1; st.wDay = 1; st.wDayOfWeek = 0;
+     st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
+     SystemTimeToFileTime(&st, &cookie.ftExpires);
+     cookie.fExpiresSet = TRUE;
+-    res = pInternetSetCookieEx2(L"http://cookie2.example.com/", &cookie, NULL, 0, &state);
++    res = pInternetSetCookieEx2(L"http://www.cookie2test.org/", &cookie, NULL, 0, &state);
+     ok(res == ERROR_SUCCESS, "got %lu\n", res);
+ 
+     size = ARRAY_SIZE(buf);
+-    ret = pInternetGetCookieExW(L"http://other.example.com/", NULL, buf, &size, INTERNET_COOKIE_HTTPONLY, NULL);
++    ret = pInternetGetCookieExW(L"http://other.cookie2test.org/", NULL, buf, &size, INTERNET_COOKIE_HTTPONLY, NULL);
+     ok(!ret && GetLastError() == ERROR_NO_MORE_ITEMS, "got %d (%lu) %s\n", ret, GetLastError(),
+        wine_dbgstr_w(buf));
+ }

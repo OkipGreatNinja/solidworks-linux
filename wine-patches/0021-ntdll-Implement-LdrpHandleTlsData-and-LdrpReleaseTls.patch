@@ -1,0 +1,282 @@
+From d3fe1362c379b2eac3fc96dd761251695d0de609 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:16:42 +0100
+Subject: [PATCH 21/36] ntdll: Implement LdrpHandleTlsData and
+ LdrpReleaseTlsEntry for x86_64.
+
+These are Windows loader internals, not exported by ntdll. In-memory DLL
+loaders that map a module themselves call them to give it static TLS:
+LdrpHandleTlsData() assigns a TLS index, writes it to *AddressOfIndex,
+allocates the TLS block in every running thread and registers the module
+so that new threads get one; LdrpReleaseTlsEntry() releases the index.
+
+Dassault Systemes' V6 runtime (3DEXPERIENCE SOLIDWORKS) loads one of its
+own modules (JS0PCC.dll, needed by JS0GROUP) this way and refuses to load
+a module with a TLS directory when it cannot find these functions. Since
+they are not exported, it locates them by scanning ntdll the way they
+appear in Windows 10:
+ - LdrpHandleTlsData's __except filter funclet does
+   "lea rdx,[\"LdrpHandleTlsData\"]" before calling
+   LdrpGenericExceptionFilter; the scanner finds that lea, the scope table
+   record naming the funclet in .rdata, and the protected range in front
+   of it back to the int3 padding before the function;
+ - LdrpReleaseTlsEntry is found by its Windows 10 prologue.
+
+Implement both on Wine's own TLS tables (alloc_tls_slot) and lay the
+x86_64 entry points out with that shape, using real SEH: a
+__C_specific_handler scope table whose filter returns
+EXCEPTION_EXECUTE_HANDLER so a fault returns the exception code, as on
+Windows, and the loader lock is released by a __FINALLY.
+
+alloc_tls_slot() now returns an NTSTATUS and sets TlsIndex itself, so a
+failure is no longer confused with "module has no TLS" (one path returned
+-1 from a BOOL function, i.e. TRUE), and the thread handle is no longer
+leaked on allocation failure.
+
+(cherry picked from commit 915546d566fa57b20be256a6608d6c44edc217b5)
+---
+ dlls/ntdll/loader.c | 178 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 170 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 4f836b1..b154bdf 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1324,9 +1324,11 @@ static BOOL is_dll_native_subsystem( LDR_DATA_TABLE_ENTRY *mod, const IMAGE_NT_H
+  *		alloc_tls_slot
+  *
+  * Allocate a TLS slot for a newly-loaded module.
++ * On success mod->TlsIndex is set to -1 if the module needs a slot; a module
++ * without TLS data is left alone and STATUS_SUCCESS is returned.
+  * The loader_section must be locked while calling this function.
+  */
+-static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
++static NTSTATUS alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+ {
+     const IMAGE_TLS_DIRECTORY *dir;
+     ULONG i, size;
+@@ -1335,10 +1337,10 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+     HANDLE thread = NULL, next;
+ 
+     if (!(dir = RtlImageDirectoryEntryToData( mod->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_TLS, &size )))
+-        return FALSE;
++        return STATUS_SUCCESS;
+ 
+     size = dir->EndAddressOfRawData - dir->StartAddressOfRawData;
+-    if (!size && !dir->SizeOfZeroFill && !dir->AddressOfCallBacks) return FALSE;
++    if (!size && !dir->SizeOfZeroFill && !dir->AddressOfCallBacks) return STATUS_SUCCESS;
+ 
+     for (i = 0; i < tls_module_count; i++)
+     {
+@@ -1357,7 +1359,7 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+ 
+         new_ptr = RtlReAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, tls_dirs,
+                                      new_count * sizeof(*tls_dirs) );
+-        if (!new_ptr) return FALSE;
++        if (!new_ptr) return STATUS_NO_MEMORY;
+         tls_dirs = new_ptr;
+         tls_module_count = new_count;
+     }
+@@ -1388,14 +1390,22 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+             void **old = teb->ThreadLocalStoragePointer;
+             void **new = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, tls_module_count * sizeof(*new));
+ 
+-            if (!new) return FALSE;
++            if (!new)
++            {
++                NtClose( thread );
++                return STATUS_NO_MEMORY;
++            }
+             if (old) memcpy( new, old, old_module_count * sizeof(*new) );
+             teb->ThreadLocalStoragePointer = new;
+             TRACE( "thread %04lx tls block %p -> %p\n", HandleToULong(teb->ClientId.UniqueThread), old, new );
+             /* FIXME: can't free old block here, should be freed at thread exit */
+         }
+ 
+-        if (!(new_ptr = RtlAllocateHeap( GetProcessHeap(), 0, size + dir->SizeOfZeroFill ))) return -1;
++        if (!(new_ptr = RtlAllocateHeap( GetProcessHeap(), 0, size + dir->SizeOfZeroFill )))
++        {
++            NtClose( thread );
++            return STATUS_NO_MEMORY;
++        }
+         memcpy( new_ptr, (void *)dir->StartAddressOfRawData, size );
+         memset( (char *)new_ptr + size, 0, dir->SizeOfZeroFill );
+ 
+@@ -1409,7 +1419,8 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+ 
+     *(DWORD *)dir->AddressOfIndex = i;
+     tls_dirs[i] = *dir;
+-    return TRUE;
++    mod->TlsIndex = -1;
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -1434,7 +1445,158 @@ static void free_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
+     memset( &tls_dirs[i], 0, sizeof(tls_dirs[i]) );
+ }
+ 
++#if defined(__x86_64__) && !defined(__arm64ec__) && defined(__WINE_PE_BUILD)
++
++/*************************************************************************
++ *		LdrpHandleTlsData / LdrpReleaseTlsEntry
++ *
++ * Windows loader internals; ntdll does not export them.  Some in-memory module
++ * loaders (Dassault Systemes' V6 runtime, used by 3DEXPERIENCE SOLIDWORKS, is
++ * one) map a DLL themselves and then call these to give it static TLS, like the
++ * real loader does: LdrpHandleTlsData() assigns the module a TLS index, stores it
++ * in *AddressOfIndex, allocates the module's TLS block in every running thread
++ * and arranges for new threads to get one; LdrpReleaseTlsEntry() gives the index
++ * back when the module is unloaded.  Such loaders cannot import them, so they
++ * locate them by scanning ntdll's code:
++ *
++ * - LdrpHandleTlsData() has an __except whose filter calls
++ *   LdrpGenericExceptionFilter( GetExceptionInformation(), "LdrpHandleTlsData" ).
++ *   Scanners look for the "lea rdx,[string]" in that filter funclet, find the
++ *   scope table record naming the funclet in .rdata (.xdata is merged into it),
++ *   and take the protected range that precedes it back to the function's start.
++ * - LdrpReleaseTlsEntry() is found by its Windows 10 prologue.
++ *
++ * The entry points below are therefore written out with that shape: real x64
++ * SEH (__C_specific_handler scope table, own pdata for the filter funclet), int3
++ * padding between the pieces, and the Windows prologue bytes.  The work is done
++ * on Wine's own TLS tables by alloc_tls_slot(), as for modules Wine loads.
++ */
++
++static void CALLBACK ldrp_tls_unlock( BOOL normal )
++{
++    RtlLeaveCriticalSection( &loader_section );
++}
++
++/* NTSTATUS LdrpHandleTlsData( LDR_DATA_TABLE_ENTRY *mod ) */
++static NTSTATUS WINAPI __attribute__((used)) ldrp_handle_tls_data( LDR_DATA_TABLE_ENTRY *mod )
++{
++    NTSTATUS status = STATUS_SUCCESS;
++
++    TRACE( "%p base %p\n", mod, mod->DllBase );
++
++    RtlEnterCriticalSection( &loader_section );
++    __TRY
++    {
++        status = alloc_tls_slot( mod );
++    }
++    __FINALLY( ldrp_tls_unlock )
++    return status;
++}
++
++/* NTSTATUS LdrpReleaseTlsEntry( LDR_DATA_TABLE_ENTRY *mod, void **tls_entry )
++ *
++ * Windows returns its internal TLS list entry in *tls_entry for the caller to
++ * free; Wine keeps no such per-module allocation, so there is nothing to return. */
++static NTSTATUS WINAPI __attribute__((used)) ldrp_release_tls_entry( LDR_DATA_TABLE_ENTRY *mod, void **tls_entry )
++{
++    const IMAGE_TLS_DIRECTORY *dir;
++    ULONG i, size;
++
++    TRACE( "%p base %p, %p\n", mod, mod->DllBase, tls_entry );
++
++    if (tls_entry) *tls_entry = NULL;
++
++    RtlEnterCriticalSection( &loader_section );
++    if ((dir = RtlImageDirectoryEntryToData( mod->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_TLS, &size )) &&
++        dir->AddressOfIndex)
++    {
++        i = *(ULONG *)dir->AddressOfIndex;
++        /* only release the slot if it really belongs to this module */
++        if (i < tls_module_count && tls_dirs[i].AddressOfIndex == dir->AddressOfIndex)
++            memset( &tls_dirs[i], 0, sizeof(tls_dirs[i]) );
++    }
++    RtlLeaveCriticalSection( &loader_section );
++    return STATUS_SUCCESS;
++}
+ 
++static LONG WINAPI __attribute__((used)) ldrp_generic_exception_filter( EXCEPTION_POINTERS *ptrs,
++                                                                        const char *function )
++{
++    WARN( "%s: exception %08lx at %p\n", function, ptrs->ExceptionRecord->ExceptionCode,
++          ptrs->ExceptionRecord->ExceptionAddress );
++    return EXCEPTION_EXECUTE_HANDLER;
++}
++
++asm( ".text\n\t"
++     ".balign 16, 0xcc\n\t"
++     ".fill 16, 1, 0xcc\n\t"
++     ".def LdrpHandleTlsData\n\t.scl 3\n\t.type 32\n\t.endef\n"
++     "LdrpHandleTlsData:\n\t"
++     ".seh_proc LdrpHandleTlsData\n"
++     ".Lldrp_handle_tls_data_try:\n\t"
++     "subq $0x28,%rsp\n\t"
++     ".seh_stackalloc 0x28\n\t"
++     ".seh_endprologue\n\t"
++     "call ldrp_handle_tls_data\n\t"
++     "nop\n"
++     ".Lldrp_handle_tls_data_try_end:\n\t"
++     "addq $0x28,%rsp\n\t"
++     "ret\n"
++     ".Lldrp_handle_tls_data_except:\n\t"     /* eax = exception code */
++     "addq $0x28,%rsp\n\t"
++     "ret\n\t"
++     ".seh_handler __C_specific_handler, @except\n\t"
++     ".seh_handlerdata\n\t"
++     ".long 1\n\t"
++     ".long .Lldrp_handle_tls_data_try@imgrel\n\t"
++     ".long .Lldrp_handle_tls_data_try_end@imgrel\n\t"
++     ".long .Lldrp_handle_tls_data_filter@imgrel\n\t"
++     ".long .Lldrp_handle_tls_data_except@imgrel\n\t"
++     ".text\n\t"
++     ".seh_endproc\n\t"
++     /* __except filter funclet */
++     ".fill 8, 1, 0xcc\n\t"
++     ".def .Lldrp_handle_tls_data_filter\n\t.scl 3\n\t.type 32\n\t.endef\n"
++     ".Lldrp_handle_tls_data_filter:\n\t"
++     ".seh_proc .Lldrp_handle_tls_data_filter\n\t"
++     ".seh_endprologue\n\t"
++     "leaq .Lldrp_handle_tls_data_name(%rip),%rdx\n\t"
++     "jmp ldrp_generic_exception_filter\n\t"
++     ".seh_endproc\n\t"
++     ".balign 16, 0xcc\n\t"
++     ".fill 16, 1, 0xcc\n\t"
++     ".def LdrpReleaseTlsEntry\n\t.scl 3\n\t.type 32\n\t.endef\n"
++     "LdrpReleaseTlsEntry:\n\t"
++     ".seh_proc LdrpReleaseTlsEntry\n\t"
++     "movq %rbx,0x8(%rsp)\n\t"
++     "pushq %rdi\n\t"
++     ".seh_pushreg %rdi\n\t"
++     "subq $0x20,%rsp\n\t"
++     ".seh_stackalloc 0x20\n\t"
++     ".seh_savereg %rbx,0x30\n\t"
++     ".seh_endprologue\n\t"
++     ".byte 0x48,0x8b,0xfa\n\t"               /* movq %rdx,%rdi */
++     ".byte 0x48,0x8b,0xd9\n\t"               /* movq %rcx,%rbx */
++     "testq %rdx,%rdx\n\t"
++     ".byte 0x75,0x0c\n\t"                    /* jnz 1f */
++     "movq %rbx,%rcx\n\t"                     /* 3 bytes */
++     "xorl %edx,%edx\n\t"                     /* 2 bytes */
++     "call ldrp_release_tls_entry\n\t"        /* 5 bytes */
++     ".byte 0xeb,0x0b\n"                      /* jmp 2f */
++     "1:\tmovq %rbx,%rcx\n\t"                 /* 3 bytes */
++     "movq %rdi,%rdx\n\t"                     /* 3 bytes */
++     "call ldrp_release_tls_entry\n"          /* 5 bytes */
++     "2:\tmovq 0x30(%rsp),%rbx\n\t"
++     "addq $0x20,%rsp\n\t"
++     "popq %rdi\n\t"
++     "ret\n\t"
++     ".seh_endproc\n\t"
++     ".section .rdata,\"dr\"\n"
++     ".Lldrp_handle_tls_data_name:\n\t"
++     ".asciz \"LdrpHandleTlsData\"\n\t"
++     ".text" );
++
++#endif  /* __x86_64__ */
+ /****************************************************************
+  *       fixup_imports_ilonly
+  *
+@@ -1490,7 +1652,7 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
+     if (!(wm->ldr.Flags & LDR_DONT_RESOLVE_REFS)) return STATUS_SUCCESS;  /* already done */
+     wm->ldr.Flags &= ~LDR_DONT_RESOLVE_REFS;
+ 
+-    if (alloc_tls_slot( &wm->ldr )) wm->ldr.TlsIndex = -1;
++    alloc_tls_slot( &wm->ldr );
+ 
+     if (!(imports = RtlImageDirectoryEntryToData( wm->ldr.DllBase, TRUE,
+                                                   IMAGE_DIRECTORY_ENTRY_IMPORT, &size )))

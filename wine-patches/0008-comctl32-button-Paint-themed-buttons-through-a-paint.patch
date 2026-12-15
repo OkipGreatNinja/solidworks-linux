@@ -1,0 +1,86 @@
+From c1faa344da511cb7976b0eacba606d2ac79419d0 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:12:18 +0100
+Subject: [PATCH 08/36] comctl32/button: Paint themed buttons through a paint
+ buffer.
+
+Native comctl32 v6 paints themed buttons into a buffered-paint memory
+DC, so the WM_ERASEBKGND and WM_PRINTCLIENT messages that
+DrawThemeParentBackground() sends to the parent carry that memory DC,
+never the button's BeginPaint() DC.
+
+SOLIDWORKS' PropertyManager pages end their WM_PRINTCLIENT handler
+with ReleaseDC(page, hdc) on the DC they were given. Releasing a DC
+works whatever window is named (see the user32 tests), so in Wine this
+released and disabled the check box's own paint DC, and everything the
+check box drew afterwards was lost: the Extrude PropertyManager's
+"Draft outward" check box and the one in front of "Direction 2" stayed
+blank.
+
+Paint themed buttons through BeginBufferedPaint()/EndBufferedPaint()
+for screen and memory DCs. Mirrored, printer and metafile DCs are
+still painted directly. The font the painting leaves selected is also
+selected into the caller's DC, as the font tests expect.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e9f7e846dc27155f78d490fb3620065d4fae1c63)
+---
+ dlls/comctl32_v6/button.c | 38 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/comctl32_v6/button.c b/dlls/comctl32_v6/button.c
+index efeb731..a297572 100644
+--- a/dlls/comctl32_v6/button.c
++++ b/dlls/comctl32_v6/button.c
+@@ -287,6 +287,42 @@ static BOOL is_themed_paint_supported(HTHEME theme, UINT btn_type)
+     return TRUE;
+ }
+ 
++/* Like native, paint themed buttons through a paint buffer, so that the parent
++ * window only ever sees a memory DC in the WM_ERASEBKGND and WM_PRINTCLIENT
++ * messages sent by DrawThemeParentBackground(). Some applications (e.g. the
++ * SOLIDWORKS PropertyManager) call ReleaseDC() on the DC they get there, which
++ * would release and invalidate our BeginPaint() DC. */
++static void themed_paint_buffered(HTHEME theme, const BUTTON_INFO *infoPtr, UINT btn_type, HDC hdc,
++                                  int draw_state, UINT dtflags)
++{
++    HPAINTBUFFER buffer = NULL;
++    HDC paint_dc = NULL;
++    DWORD type = GetObjectType(hdc);
++    RECT rc;
++
++    GetClientRect(infoPtr->hwnd, &rc);
++    /* only buffer screen and bitmap DCs; let mirrored, printer and metafile DCs see the painting */
++    if ((type == OBJ_DC || type == OBJ_MEMDC) && !(GetLayout(hdc) & LAYOUT_RTL))
++        buffer = BeginBufferedPaint(hdc, &rc, BPBF_COMPATIBLEBITMAP, NULL, &paint_dc);
++
++    if (!buffer)
++    {
++        btnThemedPaintFunc[btn_type](theme, infoPtr, hdc, draw_state, dtflags, infoPtr->state & BST_FOCUS);
++        return;
++    }
++
++    /* the paint buffer DC is fresh, carry over what the caller may have set up */
++    SelectObject(paint_dc, GetCurrentObject(hdc, OBJ_FONT));
++    SetTextColor(paint_dc, GetTextColor(hdc));
++    SetBkColor(paint_dc, GetBkColor(hdc));
++    SetBkMode(paint_dc, GetBkMode(hdc));
++
++    btnThemedPaintFunc[btn_type](theme, infoPtr, paint_dc, draw_state, dtflags, infoPtr->state & BST_FOCUS);
++    /* the font the painting leaves selected stays selected in the caller's DC, as without buffering */
++    SelectObject(hdc, GetCurrentObject(paint_dc, OBJ_FONT));
++    EndBufferedPaint(buffer, TRUE);
++}
++
+ static void init_custom_draw(NMCUSTOMDRAW *nmcd, const BUTTON_INFO *infoPtr, HDC hdc, const RECT *rc)
+ {
+     nmcd->hdr.hwndFrom = infoPtr->hwnd;
+@@ -562,7 +598,7 @@ static LRESULT CALLBACK BUTTON_WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, L
+             int drawState = get_draw_state(infoPtr);
+             UINT dtflags = BUTTON_BStoDT(style, GetWindowLongW(hWnd, GWL_EXSTYLE));
+ 
+-            btnThemedPaintFunc[btn_type](theme, infoPtr, hdc, drawState, dtflags, infoPtr->state & BST_FOCUS);
++            themed_paint_buffered(theme, infoPtr, btn_type, hdc, drawState, dtflags);
+         }
+         else if (btnPaintFunc[btn_type])
+         {

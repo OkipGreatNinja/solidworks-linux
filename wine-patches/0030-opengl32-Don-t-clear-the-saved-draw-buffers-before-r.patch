@@ -1,0 +1,58 @@
+From 4a77989ac00c5dc2208267b871899e6fdb2c942b Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:22:16 +0100
+Subject: [PATCH 30/36] opengl32: Don't clear the saved draw buffers before
+ restoring them.
+
+After a flush that presents the front buffer, pop_default_fbo_buffers()
+restores the default framebuffer draw buffers by calling
+wrap_glDrawBuffers() with ctx->draw_buffers as the source list.
+set_default_fbo_draw_buffers() cleared ctx->draw_buffers before copying
+from that list, so a context that had set more than one draw buffer with
+glDrawBuffers ended up with every draw buffer set to GL_NONE: later
+drawing went nowhere, and the next glFlush/glFinish no longer presented.
+
+Map the buffers first and copy the list with memmove, which is safe when
+source and destination are the same array. Also don't touch the saved
+state for a negative count.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 664ae5f0197d1d57ba2cafc9366996510e89ef3f)
+---
+ dlls/opengl32/unix_wgl.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/opengl32/unix_wgl.c b/dlls/opengl32/unix_wgl.c
+index 142eefb..31b1ed0 100644
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -920,6 +920,7 @@ static GLenum *set_default_fbo_draw_buffers( struct opengl_context *ctx, struct
+ {
+     UINT used[4] = {0};
+ 
++    if (count < 0) return dst; /* invalid, let the host report the error */
+     for (GLsizei i = 0; i < count; i++) dst[i] = GL_BACK_LEFT; /* some invalid combination */
+     for (GLsizei i = 0; i < count; i++)
+     {
+@@ -930,13 +931,16 @@ static GLenum *set_default_fbo_draw_buffers( struct opengl_context *ctx, struct
+         if (src[i] && !drawable_buffer_from_buffer( draw, src[i] )) return dst;
+     }
+ 
+-    memset( ctx->draw_buffers, 0, sizeof(ctx->draw_buffers) );
+-    for (GLsizei i = 0; i < count; i++)
++    for (GLsizei i = 0; i < count; i++) dst[i] = drawable_buffer_from_buffer( draw, src[i] );
++
++    /* src may be ctx->draw_buffers itself, when restoring the saved draw buffers */
++    if (count > ARRAY_SIZE(ctx->draw_buffers))
+     {
+-        dst[i] = drawable_buffer_from_buffer( draw, src[i] );
+-        if (i >= ARRAY_SIZE(ctx->draw_buffers)) FIXME( "Needs %u draw buffers\n", i );
+-        else ctx->draw_buffers[i] = src[i];
++        FIXME( "Needs %u draw buffers\n", count );
++        count = ARRAY_SIZE(ctx->draw_buffers);
+     }
++    memmove( ctx->draw_buffers, src, count * sizeof(*src) );
++    memset( ctx->draw_buffers + count, 0, (ARRAY_SIZE(ctx->draw_buffers) - count) * sizeof(*src) );
+ 
+     ctx->draw_buffer_count = count;
+     return dst;

@@ -1,0 +1,94 @@
+From 2c7eaaa1ac0738ade6107e4a6d56222d3292ef2e Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:16:51 +0100
+Subject: [PATCH 17/36] win32u: Add a FramebufferSurfaces OpenGL option,
+ separate from EmulateModeset.
+
+Wine's framebuffer surfaces (an FBO with separate front and back
+buffers, presented to the window with a real swap) were only used with
+the X11 Driver EmulateModeset option. That option also makes the process
+report emulated display modes and fakes gamma ramps.
+
+SOLIDWORKS draws its viewports into the front buffer and presents with
+glFlush; it never calls SwapBuffers. It also uses the back buffer as
+scratch (clears it, draws the view triad and labels there, copies changed
+strips to the front buffer), so front and back must stay separate. On an
+NVIDIA GPU used through PRIME render offload, the driver only shows a
+frame on a buffer swap, so without framebuffer surfaces the 3D view
+stopped updating. With EmulateModeset turned on for it, SOLIDWORKS'
+process kept writing an emulated display mode back after a monitor was
+unplugged, and Wine then hid its window as off-screen.
+
+The new option, read from HKCU\Software\Wine\OpenGL or
+HKCU\Software\Wine\AppDefaults\<app.exe>\OpenGL "FramebufferSurfaces",
+enables only the OpenGL part. It defaults to the EmulateModeset setting,
+so existing configurations behave as before.
+
+The pixel-format mismatches that used to make framebuffer surfaces fail
+with BadMatch in glXMakeContextCurrent on NVIDIA are already handled:
+GLX contexts are created without a config when GLX_EXT_no_config_context
+is available (NVIDIA has it), and the internal context is otherwise
+re-created with the drawable's format (get_thread_context).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 9f83b4df1a489b896b6128555b687053d5f962e4)
+---
+ dlls/win32u/opengl.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 1068286..6241ffc 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -83,6 +83,7 @@ static pthread_mutex_t root_context_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct opengl_context *root_core, *root_noerror, *root_compat;
+ 
+ static BOOLEAN enabled_extensions[GL_EXTENSION_COUNT];
++static BOOL use_framebuffer_surfaces;
+ static struct wgl_pixel_format *pixel_formats;
+ static UINT formats_count, onscreen_count;
+ 
+@@ -201,6 +202,19 @@ static void parse_extensions( const char *name, BOOLEAN extensions[GL_EXTENSION_
+     for (UINT i = 0; i < count; i++) extensions[parsed[i]] = set;
+ }
+ 
++static void init_framebuffer_surfaces(void)
++{
++    char *str;
++
++    /* @@ Wine registry key: HKCU\Software\Wine\OpenGL "FramebufferSurfaces" (also per application) */
++    if ((str = query_opengl_option( "FramebufferSurfaces" )))
++        use_framebuffer_surfaces = str[0] == 'y' || str[0] == 'Y' || str[0] == 't' || str[0] == 'T' || str[0] == '1';
++    else use_framebuffer_surfaces = emulate_modeset;
++    free( str );
++
++    if (use_framebuffer_surfaces) TRACE( "Using framebuffer surfaces for window drawables\n" );
++}
++
+ static void init_enabled_extensions(void)
+ {
+     char *enabled, *disabled;
+@@ -2351,13 +2365,13 @@ static struct opengl_drawable *get_window_unused_drawable( HWND hwnd, int format
+     {
+         struct client_surface *client;
+ 
+-        if (!(client = get_unused_client_surface( hwnd, format, raw || emulate_modeset )))
++        if (!(client = get_unused_client_surface( hwnd, format, raw || use_framebuffer_surfaces )))
+             WARN( "Failed to create a surface for window %p, format %d\n", hwnd, format );
+         else
+         {
+             if (!(driver_funcs->p_surface_create( client, format, &drawable )))
+                 WARN( "Failed to create a drawable for window %p, format %d\n", hwnd, format );
+-            else if (!raw && emulate_modeset && drawable->funcs != &framebuffer_surface_funcs)
++            else if (!raw && use_framebuffer_surfaces && drawable->funcs != &framebuffer_surface_funcs)
+             {
+                 struct opengl_drawable *framebuffer = framebuffer_surface_create( format, client, NULL, drawable );
+                 opengl_drawable_release( drawable );
+@@ -3661,6 +3675,7 @@ static void display_funcs_init(void)
+     UINT status;
+ 
+     init_enabled_extensions();
++    init_framebuffer_surfaces();
+ 
+     if (!use_egl) WARN( "EGL is disabled, skipping initialization\n" );
+     else if (egl_init( &driver_funcs )) TRACE( "Initialized EGL library\n" );

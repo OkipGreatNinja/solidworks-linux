@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>solidworks-linux: SOLIDWORKS for Makers on Linux with Wine</title>
+<meta name="description" content="Run 3DEXPERIENCE SOLIDWORKS for Makers on Arch or Debian based Linux with a patched Wine. No VM, no Bottles.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <p class="eyebrow">solidworks-linux</p>
+    <h1>SOLIDWORKS for Makers on Linux</h1>
+    <p class="lede">3DEXPERIENCE SOLIDWORKS running natively under a patched Wine on Arch or Debian based systems. No virtual machine, no Bottles, no root at run time, and Dassault's files are never modified.</p>
+    <p class="links"><a class="btn" href="#install">Install</a> <a class="btn ghost" href="#how">How it works</a> <a class="btn ghost" href="https://github.com/OkipGreatNinja/solidworks-linux">Source on GitHub</a></p>
+  </div>
+</header>
+
+<div class="wrap layout">
+<nav class="toc" aria-label="Contents">
+  <ol>
+    <li><a href="#status">Status</a></li>
+    <li><a href="#requirements">Requirements</a></li>
+    <li><a href="#install">Install</a></li>
+    <li><a href="#daily">Day to day</a></li>
+    <li><a href="#how">How it works</a></li>
+    <li><a href="#patches">The Wine patches</a></li>
+    <li><a href="#settings">Runtime settings</a></li>
+    <li><a href="#trouble">Troubleshooting</a></li>
+    <li><a href="#reference">Command reference</a></li>
+    <li><a href="#files">Where things live</a></li>
+    <li><a href="#legal">Licence and credits</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<section id="status">
+<h2>Status</h2>
+<div class="callout warn">
+  <p><strong>Experimental.</strong> Dassault Systèmes does not support Linux, and an update to SOLIDWORKS or the 3DEXPERIENCE Launcher can break things at any time. Keep your work backed up and use the built-in <a href="#daily">snapshots</a>.</p>
+</div>
+<table>
+  <thead><tr><th>What</th><th>Result</th></tr></thead>
+  <tbody>
+    <tr><td>Sign-in, Launcher, Dassault's installer, SOLIDWORKS 2027 (R2027x HF0.6) starting from the 3DEXPERIENCE page</td><td><span class="ok">Works</span></td></tr>
+    <tr><td>Modelling: sketches, features, 3D view, FeatureManager, PropertyManager</td><td><span class="ok">Works</span></td></tr>
+    <tr><td>Saving and opening <code>.SLDPRT</code> files (File &gt; Open)</td><td><span class="ok">Works</span></td></tr>
+    <tr><td>Arch based: tested on CachyOS, Hyprland (XWayland), NVIDIA RTX 3070 Ti laptop GPU (driver 580)</td><td><span class="ok">Tested</span></td></tr>
+    <tr><td>Debian based (Debian 12+, Ubuntu 24.04+, Mint, Pop!_OS)</td><td><span class="untested">Not tested yet</span></td></tr>
+    <tr><td>AMD or Intel graphics only (no NVIDIA GPU)</td><td><span class="untested">Not tested yet</span></td></tr>
+    <tr><td>Assemblies, drawings, simulation, rendering, add-ins</td><td><span class="untested">Not tested yet</span></td></tr>
+  </tbody>
+</table>
+<p>If you try it on something marked untested, please open an issue with the output of <code>swl diagnose</code>, whether it worked or not.</p>
+</section>
+
+<section id="requirements">
+<h2>Requirements</h2>
+<ul>
+  <li><strong>A SOLIDWORKS licence on the 3DEXPERIENCE platform</strong>, for example SOLIDWORKS for Makers. You sign in with your own account; this project does nothing to licensing.</li>
+  <li><strong>An x86-64 PC</strong> running an Arch based (Arch, CachyOS, EndeavourOS, Manjaro) or Debian based (Debian, Ubuntu, Linux Mint, Pop!_OS) distribution.</li>
+  <li><strong>An X11 session, or Wayland with XWayland.</strong> Wine draws through X11.</li>
+  <li><strong>A GPU with working OpenGL.</strong> The tested setup is an NVIDIA GPU with the proprietary driver. On a laptop with two GPUs, the display must be shown by a GPU that can present to XWayland; on the tested laptop that was the NVIDIA GPU.</li>
+  <li><strong>About 35 GB of free disk space</strong>, plus 8 GB or more of RAM (16 GB recommended).</li>
+  <li><strong>Optional: btrfs</strong> for the folder in <code>~/.local/share</code>. Snapshots are then instant; on other file systems they are full copies.</li>
+  <li><strong>Chromium or Google Chrome</strong> (not the snap version) to reach the 3DEXPERIENCE platform as a Windows browser.</li>
+</ul>
+</section>
+
+<section id="install">
+<h2>Install</h2>
+<p>All steps run as your normal user. Only <code>swl deps</code> asks for your password, to install packages. Every step is safe to run again if it stops halfway.</p>
+
+<h3>1. Get the project</h3>
+<pre><code>git clone https://github.com/OkipGreatNinja/solidworks-linux.git ~/.local/opt/solidworks-linux
+mkdir -p ~/.local/bin
+ln -sf ~/.local/opt/solidworks-linux/swl ~/.local/bin/swl</code></pre>
+<p>If <code>swl</code> is not found afterwards, add <code>~/.local/bin</code> to your <code>PATH</code> (most distributions already do) or open a new terminal.</p>
+
+<h3>2. Install the packages</h3>
+<div class="tabs" role="tablist">
+  <button role="tab" aria-selected="true" data-tab="arch">Arch based</button>
+  <button role="tab" aria-selected="false" data-tab="debian">Debian based</button>
+</div>
+<div class="tabpanel" data-panel="arch">
+<pre><code>swl doctor     # checks this machine and lists anything missing
+swl deps       # runs: sudo pacman -S --needed &lt;missing packages&gt;</code></pre>
+<p>On Arch also install Chromium for the browser step: <code>sudo pacman -S chromium</code>.</p>
+</div>
+<div class="tabpanel" data-panel="debian" hidden>
+<div class="callout warn"><p><strong>Untested.</strong> The Debian package list is a translation of the Arch one and has not been run on a Debian or Ubuntu system yet. If a package name is wrong, <code>apt-get</code> says which one; please report it.</p></div>
+<pre><code>swl doctor     # checks this machine and lists anything missing
+swl deps       # runs: sudo apt-get update &amp;&amp; sudo apt-get install &lt;missing packages&gt;</code></pre>
+<p>For the browser step: on Debian, <code>sudo apt-get install chromium</code>. On Ubuntu, Chromium is only a snap, which can't be used here; install <a href="https://www.google.com/chrome/">Google Chrome</a>'s <code>.deb</code> instead.</p>
+<p>Debian 12 and Ubuntu 22.04 or newer should have recent enough compilers (clang 14+). Older releases are not expected to work.</p>
+</div>
+<p><code>swl doctor</code> also checks that your hostname resolves. If it says it doesn't, add a line <code>127.0.1.1 &lt;your hostname&gt;</code> to <code>/etc/hosts</code>; otherwise SOLIDWORKS stalls at start.</p>
+
+<h3>3. Build the patched Wine</h3>
+<pre><code>swl build-wine     # 15 to 30 minutes</code></pre>
+<p>This downloads Wine 11.23 and wine-staging 11.23 at pinned commits (it refuses anything else), applies the <a href="#patches">39 patches</a>, compiles with clang and lld, and installs to <code>~/.local/opt/wine-sw</code>. Any Wine from your distribution is left alone.</p>
+
+<h3>4. Create the Wine prefix</h3>
+<pre><code>swl prefix         # about 10 to 15 minutes</code></pre>
+<p>Creates SOLIDWORKS' own 64-bit Wine prefix with .NET Framework 4.8, core fonts, MSXML 6, the Visual C++ 2022 runtime and Windows 11 settings. Microsoft installer windows may appear; let them finish.</p>
+
+<h3>5. Install WebView2</h3>
+<p>The 3DEXPERIENCE sign-in window uses Microsoft Edge WebView2. Download it from <a href="https://developer.microsoft.com/microsoft-edge/webview2/">Microsoft's WebView2 page</a>: choose <strong>Fixed Version</strong>, then <strong>x64</strong>. Then:</p>
+<pre><code>swl webview2 ~/Downloads/Microsoft.WebView2.FixedVersionRuntime.&lt;version&gt;.x64.cab</code></pre>
+
+<h3>6. Install the 3DEXPERIENCE Launcher</h3>
+<pre><code>swl browser</code></pre>
+<p>This opens Chromium with a separate profile that tells web pages it runs on Windows, because the platform hides the SOLIDWORKS download from Linux browsers. Sign in with your 3DEXPERIENCE account, open the SOLIDWORKS app, and download the <strong>3DEXPERIENCE Launcher</strong> <code>.msi</code> when the platform offers it. Then:</p>
+<pre><code>swl launcher ~/Downloads/&lt;Launcher file&gt;.msi</code></pre>
+<p>The Launcher runs as a Windows service inside Wine and answers on <code>http://127.0.0.1:20250</code>, which is how the platform page talks to it.</p>
+
+<h3>7. Get the SOLIDWORKS installer</h3>
+<ol>
+  <li>Back in the <code>swl browser</code> window, press <strong>Install</strong> on SOLIDWORKS. The Launcher downloads the installer media.</li>
+  <li>Run <code>swl media</code>. It finds the media in the Launcher's store and checks it. If it can't find it, pass the zip yourself: <code>swl media &lt;file.zip&gt;</code>.</li>
+  <li>Write the installer's answer file. Your tenant ID and region are in your platform address, e.g. <code>https://<strong>oi000123456</strong>-<strong>us1</strong>-makers-space.3dexperience.3ds.com</code>:
+<pre><code>swl answers --tenant OI000123456 --region us1</code></pre></li>
+  <li>Download the installer archives (about 7.6 GB; resumable, each file checked against a BLAKE3 hash):
+<pre><code>swl cafs</code></pre></li>
+</ol>
+
+<h3>8. Install and start SOLIDWORKS</h3>
+<pre><code>swl install</code></pre>
+<p>This runs Dassault's own installer; click through its pages. When it finishes, start SOLIDWORKS from the 3DEXPERIENCE page opened with <code>swl browser</code>, or directly with <code>swl run</code>.</p>
+<div class="callout"><p><strong>Sign in only on the real 3DEXPERIENCE page</strong> or its sign-in window. If a plain grey Wine box asks for a password, close it and don't type anything.</p></div>
+</section>
+
+<section id="daily">
+<h2>Day to day</h2>
+<pre><code>swl browser                   # open the 3DEXPERIENCE page; start SOLIDWORKS from there
+swl run                       # or start SOLIDWORKS directly
+swl kill                      # stop SOLIDWORKS and every Wine process of its prefix
+swl snapshots                 # list snapshots
+swl rollback auto-20261214    # go back to a snapshot
+swl diagnose                  # versions, GPU, prefix state and recent log lines</code></pre>
+<p><code>swl run</code> takes a snapshot of the prefix once a day before starting, because the Launcher can update or remove the installed release by itself. <code>swl rollback</code> restores a snapshot and keeps the current prefix as another snapshot, so a rollback can be undone. The last three automatic snapshots are kept.</p>
+<p><code>swl kill</code> only stops Wine processes of the SOLIDWORKS prefix. Games running under Proton or another Wine are not touched.</p>
+<p>After a reboot, <code>swl browser</code> first waits for the Launcher to come up (up to a minute). Without it, the platform page thinks SOLIDWORKS isn't installed and offers to install it again.</p>
+</section>
+
+<section id="how">
+<h2>How it works</h2>
+<div class="flow" aria-label="How the pieces connect">
+  <div class="node"><strong>Chromium</strong><span>separate profile that reports Windows (<code>swl browser</code>)</span></div>
+  <div class="arrow">talks to</div>
+  <div class="node"><strong>3DEXPERIENCE Launcher</strong><span>Windows service in Wine, <code>127.0.0.1:20250</code></span></div>
+  <div class="arrow">starts</div>
+  <div class="node"><strong>SOLIDWORKS</strong><span><code>sldworks.exe</code> in the patched Wine, on your GPU</span></div>
+</div>
+<p>Everything runs in one Wine prefix in <code>~/.local/share/solidworks-linux/prefix</code>, with the patched Wine in <code>~/.local/opt/wine-sw</code>. The script <code>swl</code> holds every step and the settings each step needs, so nothing is configured by hand.</p>
+<h3>The parts</h3>
+<dl>
+  <dt>Patched Wine</dt>
+  <dd>Wine 11.23 with wine-staging, plus 39 source patches that fix what SOLIDWORKS, its installer and the Launcher need. The patches are real changes to Wine's source code with tests, not byte patches of compiled files, so they can be reviewed and ported to newer Wine versions.</dd>
+  <dt>A Windows-looking browser</dt>
+  <dd>The platform only offers the SOLIDWORKS install and Launcher to Windows. <code>tools/win-browser.py</code> uses Chromium's DevTools protocol, on <code>127.0.0.1</code> only and only while the window is open, to report Windows in the user agent, <code>navigator.platform</code> and client hints. It does not read cookies, passwords or page content.</dd>
+  <dt>The Launcher as a Wine service</dt>
+  <dd>The Launcher is installed as on Windows. <code>swl</code> marks its service as interactive (otherwise its "trust this site?" prompt is invisible and Install spins forever) and registers <code>dslaunch://</code> links, which the platform uses to wake the Launcher.</dd>
+  <dt>Dassault's installer, unmodified</dt>
+  <dd>The installer is run with an answer file, and the archives are downloaded and verified by <code>swl cafs</code>. Wine patches make the installer's own checks pass honestly: WebSocket functions for its Internet Explorer 10 check, MSI feature selection as Windows does it, and unzipping through the Windows shell.</dd>
+  <dt>Snapshots</dt>
+  <dd>On btrfs the prefix is a subvolume, so a snapshot is instant and costs no space until files change. Snapshots and rollbacks need no root.</dd>
+</dl>
+</section>
+
+<section id="patches">
+<h2>The Wine patches</h2>
+<p>Each file in <code>wine-patches/</code> is one commit on top of Wine 11.23 + staging, with a commit message explaining the Windows behaviour and why SOLIDWORKS needs it. Several also add tests to Wine's test suite.</p>
+<table class="patches">
+  <thead><tr><th>#</th><th>Area</th><th>What it fixes</th></tr></thead>
+  <tbody>
+    <tr><td>0001</td><td>wineserver</td><td><code>WINE_DISABLE_NTSYNC=1</code> turns off in-process sync, which makes the .NET 4.8 native-image compiler hang.</td></tr>
+    <tr><td>0002–0005</td><td>wininet</td><td>Cookie API used by the sign-in, no false password prompts for the platform's own login scheme, keep data when seeking an uncached download, and the WebSocket API the installer checks for.</td></tr>
+    <tr><td>0006</td><td>user32</td><td>Clipboard: wait briefly while Wine's own clipboard sync holds it, instead of failing.</td></tr>
+    <tr><td>0007</td><td>user32</td><td>Pointer device functions return sensible results instead of errors.</td></tr>
+    <tr><td>0008–0010</td><td>comctl32</td><td>PropertyManager buttons and toolbars paint their background; a task-pane call no longer crashes at "Loading task panes".</td></tr>
+    <tr><td>0011</td><td>kernelbase</td><td>Executable file mappings open with the right access, as on Windows.</td></tr>
+    <tr><td>0012</td><td>sechost</td><td>Services running as LocalSystem get administrator rights, which the Launcher's service needs.</td></tr>
+    <tr><td>0013</td><td>shell32</td><td>"Show in Folder" can open your Linux file manager instead of Wine's Explorer.</td></tr>
+    <tr><td>0014–0016</td><td>win32u</td><td>Mouse capture, hover tracking and child-window positioning that SOLIDWORKS' PropertyManager and buttons rely on.</td></tr>
+    <tr><td>0017</td><td>win32u</td><td>A <code>FramebufferSurfaces</code> OpenGL option: real front and back buffers for the 3D view.</td></tr>
+    <tr><td>0018–0019</td><td>winex11</td><td>Window focus and activation under X11 / XWayland window managers.</td></tr>
+    <tr><td>0020</td><td>wineserver</td><td>Child windows from another process (embedded panes) no longer get painted over.</td></tr>
+    <tr><td>0021–0023</td><td>ntdll</td><td>Loader TLS functions used by in-memory DLL loaders, file-name wildcard matching, and <code>setjmp</code> with an unaligned buffer.</td></tr>
+    <tr><td>0024–0026, 0037</td><td>msi</td><td>Feature selection the way Windows Installer does it, so the SOLIDWORKS MSI installs its core files without being edited.</td></tr>
+    <tr><td>0027–0029, 0036, 0038</td><td>shell32</td><td>ZIP archives as shell folders, used by the installer and Launcher to unpack media.</td></tr>
+    <tr><td>0030–0034</td><td>opengl32, winex11</td><td>The 3D view on NVIDIA: pixel-format fallback, front-buffer drawing for highlights, and correctly timed presents (options <code>ChoosePixelFormatFallback</code>, <code>MirrorFrontBuffer</code>, <code>FlushRepresentDelay</code>).</td></tr>
+    <tr><td>0035</td><td>wininet tests</td><td>Test fix for 0002.</td></tr>
+    <tr><td>0039</td><td>comdlg32</td><td>File &gt; Open: send the dialog's first "file type changed" event before the folder events, as Windows does. Before, SOLIDWORKS showed "Invalid parameter." and opened nothing.</td></tr>
+  </tbody>
+</table>
+<p>The full explanation of each patch is in its commit message. Read them with <code>less wine-patches/0039-*.patch</code>, or in the built Wine source under <code>~/.cache/solidworks-linux/build/wine</code> with <code>git log</code>.</p>
+</section>
+
+<section id="settings">
+<h2>Runtime settings</h2>
+<p><code>swl</code> applies these every time it starts SOLIDWORKS, the Launcher or the browser, so they also hold when SOLIDWORKS is started from the 3DEXPERIENCE page.</p>
+<table>
+  <thead><tr><th>Setting</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>NVIDIA PRIME variables (<code>__NV_PRIME_RENDER_OFFLOAD=1</code>, <code>__GLX_VENDOR_LIBRARY_NAME=nvidia</code>)</td><td>Runs SOLIDWORKS on the NVIDIA GPU when there is one. Override with <code>SWL_GPU=integrated</code> or <code>SWL_GPU=software</code>.</td></tr>
+    <tr><td>Wine OpenGL options for <code>sldworks.exe</code>: <code>FramebufferSurfaces</code>, <code>ChoosePixelFormatFallback</code>, <code>MirrorFrontBuffer</code>, <code>FlushRepresentDelay=50</code></td><td>Turn on the patched OpenGL paths (patches 0017, 0031–0034) on NVIDIA. Without them the 3D view stays black.</td></tr>
+    <tr><td>SOLIDWORKS "Enhanced graphics performance" off</td><td>With it on, sketch lines and edges are invisible under Wine on NVIDIA. Set in SOLIDWORKS' registry; the same as <em>Tools &gt; Options &gt; Performance</em>.</td></tr>
+    <tr><td><code>WINE_DISABLE_NTSYNC=1</code></td><td>Avoids the .NET hang (patch 0001). <code>SWL_NTSYNC=1</code> turns ntsync back on.</td></tr>
+    <tr><td>Launcher service set to interactive</td><td>Its prompts are otherwise shown on a hidden desktop.</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section id="trouble">
+<h2>Troubleshooting</h2>
+<details open>
+  <summary>The platform page offers to install SOLIDWORKS again</summary>
+  <p>The Launcher wasn't running when the page loaded, usually just after a reboot. Close the browser and run <code>swl browser</code> again: it waits for the Launcher first. If it still happens, check that <code>ss -ltn | grep 20250</code> shows the Launcher listening, and run <code>swl diagnose</code>.</p>
+</details>
+<details>
+  <summary>SOLIDWORKS doesn't start, or a previous one hangs</summary>
+  <p>Run <code>swl kill</code>, wait a few seconds, and start it again. This stops all Wine processes of the SOLIDWORKS prefix, including stale ones left behind by a crash.</p>
+</details>
+<details>
+  <summary>The window is see-through</summary>
+  <p>Your compositor makes windows partly transparent (common in Hyprland and KDE themes). Add a rule that keeps <code>sldworks.exe</code> fully opaque. Hyprland example (Lua config):</p>
+<pre><code>hl.window_rule({ match = { class = "^(sldworks\\.exe)$" }, opacity = "1.0 override" })</code></pre>
+  <p>In the classic <code>hyprland.conf</code> syntax: <code>windowrule = opacity 1.0 override, class:^(sldworks\.exe)$</code>.</p>
+</details>
+<details>
+  <summary>Dropdown lists and menus open in the middle of the screen</summary>
+  <p>A window rule in your window manager centres every floating Wine window, including dropdown lists, menus and tooltips. Limit the rule to windows that have a title: Wine's popups have none. For a Hyprland rule that matches <code>class = "^(.*\\.exe)$"</code> and <code>float = true</code>, add <code>title = "^(.+)$"</code> to its match.</p>
+</details>
+<details>
+  <summary>The 3D view is black</summary>
+  <p>Start SOLIDWORKS through <code>swl</code> (<code>swl browser</code> or <code>swl run</code>) so the OpenGL settings are applied. On a two-GPU laptop, check that <code>swl doctor</code> reports the NVIDIA GPU. With <code>SWL_GPU=integrated</code> on a laptop whose integrated GPU can't present to XWayland, the view is black too.</p>
+</details>
+<details>
+  <summary>Lines or edges are invisible</summary>
+  <p>Turn off <em>Tools &gt; Options &gt; Performance &gt; Enhanced graphics performance</em> and restart SOLIDWORKS. <code>swl</code> sets this when you use the NVIDIA mode, but SOLIDWORKS can turn it on again after an update.</p>
+</details>
+<details>
+  <summary>"Invalid parameter." in File &gt; Open</summary>
+  <p>Fixed by patch 0039. If you built Wine before that patch, update the project and run <code>swl build-wine</code> again.</p>
+</details>
+<details>
+  <summary>A plain grey window asks for a user name and password</summary>
+  <p>Close it without typing. Only sign in on the 3DEXPERIENCE page or SOLIDWORKS' own sign-in window.</p>
+</details>
+<details>
+  <summary>Something else</summary>
+  <p>Run <code>swl diagnose</code> and open an issue with its output. Logs are in <code>~/.local/state/solidworks-linux/logs</code>. <code>SWL_DEBUG=1</code> logs more Wine errors.</p>
+</details>
+</section>
+
+<section id="reference">
+<h2>Command reference</h2>
+<table>
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>swl doctor</code></td><td>Check this machine: packages, disk space, btrfs, hostname, GPU, display.</td></tr>
+    <tr><td><code>swl deps</code></td><td>Install missing packages with pacman or apt-get (asks for sudo).</td></tr>
+    <tr><td><code>swl build-wine</code></td><td>Build and install the patched Wine.</td></tr>
+    <tr><td><code>swl prefix</code></td><td>Create or update the Wine prefix.</td></tr>
+    <tr><td><code>swl webview2 &lt;file.cab&gt;</code></td><td>Install the WebView2 runtime.</td></tr>
+    <tr><td><code>swl browser [url]</code></td><td>Open Chromium reporting Windows; starts the Launcher first if installed.</td></tr>
+    <tr><td><code>swl launcher &lt;file.msi&gt;</code></td><td>Install the 3DEXPERIENCE Launcher.</td></tr>
+    <tr><td><code>swl media [file.zip]</code></td><td>Find and stage the SOLIDWORKS installer media.</td></tr>
+    <tr><td><code>swl answers --tenant ID [--region R]</code></td><td>Write the installer's answer file.</td></tr>
+    <tr><td><code>swl cafs</code></td><td>Download and verify the installer archives.</td></tr>
+    <tr><td><code>swl install</code></td><td>Run Dassault's installer.</td></tr>
+    <tr><td><code>swl run [args]</code></td><td>Start SOLIDWORKS.</td></tr>
+    <tr><td><code>swl snapshot [name]</code> / <code>snapshots</code> / <code>rollback &lt;name&gt;</code></td><td>Manage prefix snapshots.</td></tr>
+    <tr><td><code>swl kill</code></td><td>Stop every Wine process of this prefix.</td></tr>
+    <tr><td><code>swl wine &lt;cmd…&gt;</code></td><td>Run a command in the prefix, e.g. <code>swl wine winecfg</code>.</td></tr>
+    <tr><td><code>swl diagnose</code></td><td>Print versions, GPU, prefix state and recent log lines.</td></tr>
+  </tbody>
+</table>
+<h3>Environment variables</h3>
+<table>
+  <tbody>
+    <tr><td><code>SWL_HOME</code></td><td>Data folder (default <code>~/.local/share/solidworks-linux</code>).</td></tr>
+    <tr><td><code>SWL_GPU</code></td><td><code>nvidia</code>, <code>integrated</code> or <code>software</code> (default: <code>nvidia</code> when present).</td></tr>
+    <tr><td><code>SWL_NTSYNC=1</code></td><td>Use Wine's in-process sync (off by default).</td></tr>
+    <tr><td><code>SWL_DEBUG=1</code></td><td>Verbose Wine error logging.</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section id="files">
+<h2>Where things live</h2>
+<table>
+  <tbody>
+    <tr><td><code>~/.local/opt/solidworks-linux</code></td><td>This project: <code>swl</code>, <code>wine-patches/</code>, <code>data/</code>, <code>tools/</code></td></tr>
+    <tr><td><code>~/.local/opt/wine-sw</code></td><td>The patched Wine</td></tr>
+    <tr><td><code>~/.local/share/solidworks-linux</code></td><td>Wine prefix, snapshots, browser profile, state</td></tr>
+    <tr><td><code>~/.local/state/solidworks-linux/logs</code></td><td>Logs</td></tr>
+    <tr><td><code>~/.cache/solidworks-linux</code></td><td>Wine source, build tree and downloads; safe to delete after building (a few GB)</td></tr>
+  </tbody>
+</table>
+<p>To remove everything: <code>swl kill</code>, then delete these five folders, <code>~/.local/bin/swl</code> and <code>~/.local/share/applications/swl-dslaunch.desktop</code>. Your SOLIDWORKS files in <code>~/Documents</code> are not touched.</p>
+</section>
+
+<section id="legal">
+<h2>Licence and credits</h2>
+<p>The Wine patches are, like Wine, licensed under the GNU LGPL 2.1 or later, and so is the rest of this project. See <code>LICENSE</code> and <code>NOTICE</code>.</p>
+<p>This project builds on the research of <a href="https://github.com/ezeren76neptune/solidworks-wine">ezeren76neptune/solidworks-wine</a>, from which the archive lists in <code>data/</code> are taken. Its binary patches to compiled Wine were reimplemented here as source patches.</p>
+<p>SOLIDWORKS, 3DEXPERIENCE and related names are trademarks of Dassault Systèmes. This project is not affiliated with or supported by Dassault Systèmes, and it does not modify, bypass or alter any licensing.</p>
+</section>
+
+</main>
+</div>
+<footer class="wrap foot"><p>solidworks-linux · <a href="https://github.com/OkipGreatNinja/solidworks-linux">Source</a> · <a href="https://github.com/OkipGreatNinja/solidworks-linux/issues">Report a problem</a></p></footer>
+
+<script>
+document.querySelectorAll('.tabs button').forEach(function (b) {
+  b.addEventListener('click', function () {
+    document.querySelectorAll('.tabs button').forEach(function (x) { x.setAttribute('aria-selected', x === b ? 'true' : 'false'); });
+    document.querySelectorAll('.tabpanel').forEach(function (p) { p.hidden = p.dataset.panel !== b.dataset.tab; });
+  });
+});
+</script>
+</body>
+</html>

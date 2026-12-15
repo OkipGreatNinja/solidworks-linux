@@ -1,0 +1,116 @@
+From 78b58c765b51b859c62868d8d8658493bc493754 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 19:57:22 +0100
+Subject: [PATCH] msi: Install UIDisallowAbsent child features of installed
+ parents.
+
+A feature with msidbFeatureAttributesUIDisallowAbsent cannot be absent
+while its parent is installed, even without
+msidbFeatureAttributesFollowParent and even when ADDLOCAL does not list
+it. Wine left such children absent, so a package that puts its core
+files in hidden UIDisallowAbsent features (SOLIDWORKS 2027 keeps
+SLDWORKS.exe in one) installed without them when ADDLOCAL named only
+optional features, and failed later in a custom action.
+
+Install the child locally, or from source if it favours source, when the
+parent is installed locally or from source and the child's level is
+within INSTALLLEVEL.
+---
+ dlls/msi/action.c        | 22 +++++++++++++++++++---
+ dlls/msi/tests/package.c | 12 ++++++++++++
+ 2 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/msi/action.c b/dlls/msi/action.c
+index 8364c04b0e..9e67004c5d 100644
+--- a/dlls/msi/action.c
++++ b/dlls/msi/action.c
+@@ -1668,7 +1668,7 @@ static BOOL is_feature_absent( MSIFEATURE *feature )
+     return feature->ActionRequest == INSTALLSTATE_ABSENT;
+ }
+ 
+-static void follow_parent( MSIFEATURE *feature )
++static void follow_parent( MSIFEATURE *feature, int level )
+ {
+     FeatureList *fl;
+ 
+@@ -1686,7 +1686,23 @@ static void follow_parent( MSIFEATURE *feature )
+             fl->feature->Action = feature->Action;
+             fl->feature->ActionRequest = feature->ActionRequest;
+         }
+-        follow_parent( fl->feature );
++        /* msidbFeatureAttributesUIDisallowAbsent alone also keeps the child
++         * from staying absent while its parent is installed. */
++        else if (!(fl->feature->Attributes & msidbFeatureAttributesFollowParent) &&
++                 (fl->feature->Attributes & msidbFeatureAttributesUIDisallowAbsent) &&
++                 fl->feature->Level > 0 && fl->feature->Level <= level && is_feature_absent( fl->feature ) &&
++                 (feature->ActionRequest == INSTALLSTATE_LOCAL || feature->ActionRequest == INSTALLSTATE_SOURCE))
++        {
++            INSTALLSTATE state = (fl->feature->Attributes & msidbFeatureAttributesFavorSource) ?
++                                 INSTALLSTATE_SOURCE : INSTALLSTATE_LOCAL;
++
++            TRACE("child %s (level %d) cannot be absent while parent %s is installed\n",
++                  debugstr_w(fl->feature->Feature), fl->feature->Level, debugstr_w(feature->Feature));
++
++            fl->feature->Action = state;
++            fl->feature->ActionRequest = state;
++        }
++        follow_parent( fl->feature, level );
+     }
+ }
+ 
+@@ -1808,7 +1824,7 @@ UINT MSI_SetFeatureStates(MSIPACKAGE *package)
+     {
+         if (feature->Feature_Parent) continue;
+         disable_children( feature, level );
+-        follow_parent( feature );
++        follow_parent( feature, level );
+     }
+ 
+     /* now we want to set component state based based on feature state */
+diff --git a/dlls/msi/tests/package.c b/dlls/msi/tests/package.c
+index 884a0022fb..1cbd433297 100644
+--- a/dlls/msi/tests/package.c
++++ b/dlls/msi/tests/package.c
+@@ -5504,6 +5504,10 @@ static MSIHANDLE create_feature_tree_package( const char *addlocal )
+     add_feature_entry( hdb, "'follow_forced', 'parent', '', '', 2, 200, '', 18" );
+     /* msidbFeatureAttributesFollowParent, level 0 */
+     add_feature_entry( hdb, "'follow_zero', 'parent', '', '', 2, 0, '', 18" );
++    /* msidbFeatureAttributesUIDisallowAbsent | msidbFeatureAttributesDisallowAdvertise */
++    add_feature_entry( hdb, "'forced', 'parent', '', '', 2, 1, '', 24" );
++    /* msidbFeatureAttributesUIDisallowAbsent, high level */
++    add_feature_entry( hdb, "'forced_high', 'parent', '', '', 2, 200, '', 16" );
+ 
+     /* msidbFeatureAttributesFavorSource */
+     add_feature_entry( hdb, "'srcparent', '', '', '', 2, 1, '', 1" );
+@@ -5563,6 +5567,8 @@ static void test_feature_tree_states(void)
+     /* ... unless it also has msidbFeatureAttributesUIDisallowAbsent */
+     test_feature_states( __LINE__, hpkg, "follow_forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
+     test_feature_states( __LINE__, hpkg, "follow_zero", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "forced_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
+     test_feature_states( __LINE__, hpkg, "srcparent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_SOURCE, FALSE );
+     test_feature_states( __LINE__, hpkg, "srcfollow", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_SOURCE, FALSE );
+     test_feature_states( __LINE__, hpkg, "srcfollow_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
+@@ -5586,6 +5592,10 @@ static void test_feature_tree_states(void)
+     test_feature_states( __LINE__, hpkg, "follow_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
+     test_feature_states( __LINE__, hpkg, "follow_forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
+     test_feature_states( __LINE__, hpkg, "follow_zero", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    /* not listed, but msidbFeatureAttributesUIDisallowAbsent keeps it from staying absent */
++    test_feature_states( __LINE__, hpkg, "forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    /* ... only within INSTALLLEVEL */
++    test_feature_states( __LINE__, hpkg, "forced_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
+     test_feature_states( __LINE__, hpkg, "srcparent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
+     test_feature_states( __LINE__, hpkg, "srcfollow", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
+     /* a parent above INSTALLLEVEL is installed for its listed child */
+@@ -5609,6 +5619,8 @@ static void test_feature_tree_states(void)
+     test_feature_states( __LINE__, hpkg, "follow", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
+     test_feature_states( __LINE__, hpkg, "follow_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
+     test_feature_states( __LINE__, hpkg, "follow_forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "forced_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
+ 
+     MsiCloseHandle( hpkg );
+     DeleteFileA( msifile );
+-- 
+2.56.1
+

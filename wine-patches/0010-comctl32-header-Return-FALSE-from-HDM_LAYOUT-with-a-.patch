@@ -1,0 +1,30 @@
+From 22f9e9e9fa693c70bc91907899a35723a7c43d11 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:12:18 +0100
+Subject: [PATCH 10/36] comctl32/header: Return FALSE from HDM_LAYOUT with a
+ NULL HDLAYOUT.
+
+Native returns FALSE when lParam is NULL; Wine dereferenced it. A
+SOLIDWORKS task pane sends exactly that at startup ("Loading task
+panes..."), which crashed in comctl32.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ad085373cc9dc4d09b07c6ec1b62b823eff84511)
+---
+ dlls/comctl32/header.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/dlls/comctl32/header.c b/dlls/comctl32/header.c
+index 2543e0a..161c7bf 100644
+--- a/dlls/comctl32/header.c
++++ b/dlls/comctl32/header.c
+@@ -1495,6 +1495,9 @@ HEADER_InsertItemT (HEADER_INFO *infoPtr, INT nItem, const HDITEMW *phdi, BOOL b
+ static LRESULT
+ HEADER_Layout (HEADER_INFO *infoPtr, LPHDLAYOUT lpLayout)
+ {
++    if (!lpLayout)
++        return FALSE;
++
+     lpLayout->pwpos->hwndInsertAfter = 0;
+     lpLayout->pwpos->x = lpLayout->prc->left;
+     lpLayout->pwpos->y = lpLayout->prc->top;

@@ -1,0 +1,63 @@
+From 45ab237f1f43aaa9e0af9ff806a7b3669746ee94 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:12:18 +0100
+Subject: [PATCH 09/36] comctl32/toolbar: Always give the toolbar a background.
+
+Two cases left a toolbar's background unpainted:
+
+- With a theme active, WM_ERASEBKGND is handed to the parent, and the
+  toolbar paints nothing itself when the parent reports it erased. A
+  parent may claim the erase without painting; SOLIDWORKS' main frame
+  does, for the shortcut bar (S key). Fill the toolbar's own background
+  (COLOR_BTNFACE class brush) first; a parent that paints still paints
+  over it.
+
+- With a caller-supplied DC (WM_PRINTCLIENT, or WM_PAINT with a DC),
+  there is no BeginPaint() to erase the background. SOLIDWORKS renders
+  the shortcut bar into a fresh memory bitmap this way, so the area
+  without buttons (the bar is as wide as its search box) stayed black.
+  Run the toolbar's erase first in that case, except for transparent
+  v6 toolbars, which TOOLBAR_Refresh() already erases.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b463a0414766e0831dd4c3afde6a763d6786ec64)
+---
+ dlls/comctl32/toolbar.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/dlls/comctl32/toolbar.c b/dlls/comctl32/toolbar.c
+index b42e3e0..e07819a 100644
+--- a/dlls/comctl32/toolbar.c
++++ b/dlls/comctl32/toolbar.c
+@@ -5439,6 +5439,12 @@ TOOLBAR_DoEraseBackground (TOOLBAR_INFO *infoPtr, WPARAM wParam, LPARAM lParam)
+ 	HDC hdc = (HDC)wParam;
+ 	HWND parent;
+ 
++	/* A themed toolbar shows its parent's background, but the parent may claim
++	 * the erase without painting anything (SOLIDWORKS' main frame does), so
++	 * start from the toolbar's own background, which the parent paints over. */
++	if (!(infoPtr->dwStyle & TBSTYLE_TRANSPARENT))
++	    DefWindowProcW (infoPtr->hwndSelf, WM_ERASEBKGND, wParam, lParam);
++
+ 	pt.x = 0;
+ 	pt.y = 0;
+ 	parent = GetParent(infoPtr->hwndSelf);
+@@ -6468,6 +6474,18 @@ TOOLBAR_Paint (TOOLBAR_INFO *infoPtr, WPARAM wParam)
+ 
+     TRACE("psrect=(%s)\n", wine_dbgstr_rect(&ps.rcPaint));
+ 
++    /* With a caller-supplied DC (WM_PRINTCLIENT, or WM_PAINT drawing off-screen)
++     * there is no BeginPaint() to erase the background, and the DC may well be a
++     * fresh bitmap: erase it here so that the areas without buttons get the
++     * toolbar background. Refresh already does that for transparent v6 toolbars. */
++    if (wParam)
++    {
++#if __WINE_COMCTL32_VERSION == 6
++        if (!(infoPtr->dwStyle & TBSTYLE_TRANSPARENT))
++#endif
++            TOOLBAR_DoEraseBackground (infoPtr, wParam, 0);
++    }
++
+     TOOLBAR_Refresh (infoPtr, hdc, &ps);
+     if (!wParam) EndPaint (infoPtr->hwndSelf, &ps);
+ 

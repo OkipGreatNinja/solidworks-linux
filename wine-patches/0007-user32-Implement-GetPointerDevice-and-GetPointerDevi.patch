@@ -1,0 +1,88 @@
+From e1f61b8019816fcfcf0be5ecbf5ddec9d31a7066 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:10:29 +0100
+Subject: [PATCH 07/36] user32: Implement GetPointerDevice and
+ GetPointerDeviceCursors.
+
+Wine reports no pointer devices, so no device handle is valid: both
+functions fail with ERROR_INVALID_PARAMETER. Also make GetPointerDevices
+succeed with a zero count when the caller passes a buffer, since an
+empty device list is a complete answer, and set the last error when
+the count pointer is NULL.
+
+GetPointerDevice wasn't exported at all. The EO.WebEngine browser used
+by the McMaster-Carr SOLIDWORKS add-in resolves user32 imports itself,
+and its helper process quit ("Child process exited unexpectedly") when
+the export was missing, leaving the add-in's task pane blank.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit f75b78b134b66634ad1b06dc4f58248a1377aee4)
+---
+ dlls/user32/misc.c      | 32 +++++++++++++++++++++++++++++---
+ dlls/user32/user32.spec |  4 ++--
+ 2 files changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/user32/misc.c b/dlls/user32/misc.c
+index 0fa04b8..c14fc2d 100644
+--- a/dlls/user32/misc.c
++++ b/dlls/user32/misc.c
+@@ -475,15 +475,41 @@ BOOL WINAPI GetPointerDevices(UINT32 *device_count, POINTER_DEVICE_INFO *devices
+     FIXME("(%p %p): partial stub\n", device_count, devices);
+ 
+     if (!device_count)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
++    }
+ 
+-    if (devices)
+-        return FALSE;
+-
++    /* we don't expose any pointer devices (pen, touch, touchpad) yet, so an
++     * empty list is a complete answer whether or not a buffer was supplied */
+     *device_count = 0;
+     return TRUE;
+ }
+ 
++/**********************************************************************
++ * GetPointerDevice [USER32.@]
++ *
++ * Since GetPointerDevices() reports no devices, no device handle can be valid.
++ */
++BOOL WINAPI GetPointerDevice(HANDLE device, POINTER_DEVICE_INFO *info)
++{
++    FIXME("(%p %p): no pointer devices\n", device, info);
++
++    SetLastError(ERROR_INVALID_PARAMETER);
++    return FALSE;
++}
++
++/**********************************************************************
++ * GetPointerDeviceCursors [USER32.@]
++ */
++BOOL WINAPI GetPointerDeviceCursors(HANDLE device, UINT32 *count, POINTER_DEVICE_CURSOR_INFO *cursors)
++{
++    FIXME("(%p %p %p): no pointer devices\n", device, count, cursors);
++
++    SetLastError(ERROR_INVALID_PARAMETER);
++    return FALSE;
++}
++
+ /**********************************************************************
+  * RegisterTouchHitTestingWindow [USER32.@]
+  */
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+index 241b400..c0ef6d6 100644
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -625,8 +625,8 @@
+ @ stdcall GetParent(long)
+ @ stdcall GetPhysicalCursorPos(ptr)
+ # @ stub GetPointerCursorId
+-# @ stub GetPointerDevice
+-# @ stub GetPointerDeviceCursors
++@ stdcall GetPointerDevice(ptr ptr)
++@ stdcall GetPointerDeviceCursors(ptr ptr ptr)
+ # @ stub GetPointerDeviceInputSpace
+ # @ stub GetPointerDeviceOrientation
+ @ stdcall GetPointerDeviceProperties(ptr ptr ptr)

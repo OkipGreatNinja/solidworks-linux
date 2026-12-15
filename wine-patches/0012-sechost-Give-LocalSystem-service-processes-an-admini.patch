@@ -1,0 +1,154 @@
+From ee000043389880c1f799fa522de3e51a559bb775 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:14:16 +0100
+Subject: [PATCH 12/36] sechost: Give LocalSystem service processes an
+ administrator token.
+
+On Windows, services configured to run as LocalSystem get the SYSTEM
+token, which is a member of Administrators and holds all privileges.
+In Wine they inherited services.exe's ordinary limited token, so a
+service could not do administrative work on behalf of the user.
+
+The 3DEXPERIENCE Launcher service runs the SOLIDWORKS for Makers
+uninstaller and installer for an update. The uninstaller refused to
+run ("must be run from an elevated Command Prompt") and the update
+failed with "Uninstallation Error".
+
+When services.exe sends the first SERVICE_CONTROL_START to a dispatcher,
+grant the process Wine's elevated administrator token
+(ProcessWineGrantAdminToken, as explorer.exe already gets) if:
+ - the process was started by the process serving its control pipe,
+   and that process is %SystemRoot%\system32\services.exe, and
+ - the service being started is configured to run as LocalSystem.
+Programs that merely call StartServiceCtrlDispatcher, and services
+configured for another account (LocalService, NetworkService, a user),
+keep their token. Processes the service starts inherit the new token,
+as they inherit SYSTEM's on Windows.
+
+Security: Wine's tokens are not a security boundary. Every Wine process
+runs as the same Unix user, can open, debug and write to every other
+process of that user, and ProcessWineGrantAdminToken itself is not
+access checked, so any Wine process could already elevate itself. This
+change therefore grants no capability that wasn't already reachable;
+it only makes the elevated state appear where Windows programs expect
+it, so their elevation checks (IsUserAnAdmin, TokenElevation) pass for
+LocalSystem services. On the host, an elevated Wine process has exactly
+the Unix permissions of the user, nothing more.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 09859436e55c77566211739dd6e172ba3f47e48e)
+---
+ dlls/sechost/service.c | 86 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+index f05fd2d..65aeba8 100644
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -26,6 +26,7 @@
+ #include "winbase.h"
+ #include "winsvc.h"
+ #include "winternl.h"
++#include "winioctl.h"
+ #include "winuser.h"
+ #include "dbt.h"
+ 
+@@ -1665,6 +1666,88 @@ static DWORD service_handle_control( struct service_data *service, DWORD control
+     return ret;
+ }
+ 
++/* Is the current process one that services.exe started, i.e. is its parent the
++ * process serving our control pipe, and is that process services.exe? */
++static BOOL started_by_service_manager( HANDLE pipe )
++{
++    PROCESS_BASIC_INFORMATION pbi;
++    WCHAR path[MAX_PATH], expected[MAX_PATH];
++    IO_STATUS_BLOCK iosb;
++    ULONG server_pid;
++    DWORD len = ARRAY_SIZE(path);
++    HANDLE process;
++    BOOL ret;
++
++    if (NtFsControlFile( pipe, NULL, NULL, NULL, &iosb, FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE,
++                         (void *)"ServerProcessId", sizeof("ServerProcessId"),
++                         &server_pid, sizeof(server_pid) ))
++        return FALSE;
++    if (NtQueryInformationProcess( GetCurrentProcess(), ProcessBasicInformation, &pbi, sizeof(pbi), NULL ))
++        return FALSE;
++    if (pbi.InheritedFromUniqueProcessId != server_pid) return FALSE;
++
++    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, server_pid ))) return FALSE;
++    ret = QueryFullProcessImageNameW( process, 0, path, &len );
++    CloseHandle( process );
++    if (!ret) return FALSE;
++
++    len = GetSystemDirectoryW( expected, ARRAY_SIZE(expected) - ARRAY_SIZE(L"\\services.exe") );
++    if (!len || len >= ARRAY_SIZE(expected) - ARRAY_SIZE(L"\\services.exe")) return FALSE;
++    wcscat( expected, L"\\services.exe" );
++    return !wcsicmp( path, expected );
++}
++
++/* Does the service run under the LocalSystem account? */
++static BOOL service_runs_as_local_system( SC_HANDLE manager, const WCHAR *name )
++{
++    QUERY_SERVICE_CONFIGW *config = NULL;
++    SC_HANDLE service;
++    DWORD size = 0;
++    BOOL ret = FALSE;
++
++    if (!(service = OpenServiceW( manager, name, SERVICE_QUERY_CONFIG ))) return FALSE;
++    if (!QueryServiceConfigW( service, NULL, 0, &size ) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
++        (config = malloc( size )) && QueryServiceConfigW( service, config, size, &size ))
++    {
++        const WCHAR *account = config->lpServiceStartName;
++        ret = !account || !account[0] || !wcsicmp( account, L"LocalSystem" ) ||
++              !wcsicmp( account, L".\\LocalSystem" ) || !wcsicmp( account, L"NT AUTHORITY\\SYSTEM" );
++    }
++    free( config );
++    CloseServiceHandle( service );
++    return ret;
++}
++
++/* On Windows, services configured to run as LocalSystem get the SYSTEM token,
++ * which is a member of the Administrators group and has full privileges. Wine
++ * has no separate SYSTEM account, so give such service processes Wine's
++ * elevated administrator token instead, the way explorer.exe gets one; the
++ * processes they start inherit it. Only do this for processes services.exe
++ * actually started, when it asks them to start a LocalSystem service: an
++ * ordinary program calling StartServiceCtrlDispatcher keeps its token. */
++static void grant_service_admin_token( struct dispatcher_data *disp, const WCHAR *name )
++{
++    static BOOL done;
++    NTSTATUS status;
++
++    if (done) return;
++    done = TRUE;
++
++    if (!started_by_service_manager( disp->pipe ))
++    {
++        WARN( "process was not started by the service manager, not elevating\n" );
++        return;
++    }
++    if (!service_runs_as_local_system( disp->manager, name ))
++    {
++        TRACE( "service %s doesn't run as LocalSystem, not elevating\n", debugstr_w(name) );
++        return;
++    }
++    TRACE( "service %s runs as LocalSystem, granting admin token\n", debugstr_w(name) );
++    if ((status = NtSetInformationProcess( GetCurrentProcess(), ProcessWineGrantAdminToken, NULL, 0 )))
++        WARN( "couldn't grant admin token, status %#lx\n", status );
++}
++
+ static DWORD WINAPI service_control_dispatcher( void *arg )
+ {
+     struct dispatcher_data *disp = arg;
+@@ -1745,6 +1828,9 @@ static DWORD WINAPI service_control_dispatcher( void *arg )
+                 FIXME( "failed to open service %s\n", debugstr_w(name) );
+         }
+ 
++        if (info.control == SERVICE_CONTROL_START && !service->thread)
++            grant_service_admin_token( disp, name );
++
+         data_size -= info.name_size * sizeof(WCHAR);
+         result = service_handle_control(service, info.control, data_size ?
+                                         &data[info.name_size * sizeof(WCHAR)] : NULL, data_size);

@@ -1,0 +1,87 @@
+From 916ec3e34de89414652bbe168b1dd0346813c1f6 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:13:46 +0100
+Subject: [PATCH 24/36] msi: Install the parents of features requested through
+ ADDLOCAL and similar properties.
+
+A feature can only be installed together with its parent. When ADDLOCAL,
+ADDSOURCE or ADVERTISE request a feature whose parents are not requested,
+Windows Installer installs the parents too, while Wine left them absent.
+Parents with level 0 are never installed, and their children stay absent.
+
+A parent whose level is above INSTALLLEVEL but which is explicitly
+requested no longer disables its children either.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e19482fdfc845dd72ba46d3b6bafe1c105fe1d2a)
+---
+ dlls/msi/action.c | 43 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/msi/action.c b/dlls/msi/action.c
+index ba28154..1e536c5 100644
+--- a/dlls/msi/action.c
++++ b/dlls/msi/action.c
+@@ -1602,13 +1602,52 @@ static BOOL process_overrides( MSIPACKAGE *package, int level )
+     return ret;
+ }
+ 
++static inline BOOL is_install_request( INSTALLSTATE state )
++{
++    return state == INSTALLSTATE_LOCAL || state == INSTALLSTATE_SOURCE ||
++           state == INSTALLSTATE_ADVERTISED || state == INSTALLSTATE_DEFAULT;
++}
++
++/* A feature that is listed in ADDLOCAL, ADDSOURCE etc. is installed even if
++ * its level is above INSTALLLEVEL, and so are its parents. Level 0 features
++ * are never installed. */
++static void select_parents( MSIPACKAGE *package )
++{
++    MSIFEATURE *feature, *cur, *parent;
++
++    LIST_FOR_EACH_ENTRY( feature, &package->features, MSIFEATURE, entry )
++    {
++        if (feature->Level <= 0 || !is_install_request( feature->ActionRequest )) continue;
++
++        cur = feature;
++        while (cur->Feature_Parent && (parent = msi_get_loaded_feature( package, cur->Feature_Parent )))
++        {
++            if (parent == cur || parent->Level <= 0) break;
++            if (parent->ActionRequest != INSTALLSTATE_UNKNOWN || parent->Installed != INSTALLSTATE_ABSENT) break;
++
++            TRACE("parent %s (level %d) of requested feature %s set to %d\n",
++                  debugstr_w(parent->Feature), parent->Level, debugstr_w(feature->Feature), feature->ActionRequest);
++
++            parent->Action = feature->ActionRequest;
++            parent->ActionRequest = feature->ActionRequest;
++            cur = parent;
++        }
++    }
++}
++
++static BOOL is_feature_disabled( MSIFEATURE *feature, int level )
++{
++    if (feature->Level <= 0) return TRUE;
++    return feature->Level > level && !is_install_request( feature->ActionRequest );
++}
++
+ static void disable_children( MSIFEATURE *feature, int level )
+ {
+     FeatureList *fl;
+ 
+     LIST_FOR_EACH_ENTRY( fl, &feature->Children, FeatureList, entry )
+     {
+-        if (!is_feature_selected( feature, level ))
++        if (is_feature_disabled( feature, level ))
+         {
+             TRACE("child %s (level %d request %d) follows disabled parent %s (level %d request %d)\n",
+                   debugstr_w(fl->feature->Feature), fl->feature->Level, fl->feature->ActionRequest,
+@@ -1653,6 +1692,8 @@ UINT MSI_SetFeatureStates(MSIPACKAGE *package)
+ 
+     if (msi_get_property_int( package->db, L"Preselected", 0 ))
+     {
++        select_parents( package );
++
+         LIST_FOR_EACH_ENTRY( feature, &package->features, MSIFEATURE, entry )
+         {
+             if (!is_feature_selected( feature, level )) continue;

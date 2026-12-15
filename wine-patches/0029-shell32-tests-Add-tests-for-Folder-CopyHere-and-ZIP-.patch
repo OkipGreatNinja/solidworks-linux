@@ -1,0 +1,716 @@
+From 301a4d1f2d812f6c3ac59907def71b560274891d Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:20:37 +0100
+Subject: [PATCH 29/36] shell32/tests: Add tests for Folder::CopyHere and ZIP
+ folders.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7bb90c86ec45c2e6f3da7ee80ba82a82bb93707d)
+---
+ dlls/shell32/tests/shelldispatch.c | 671 ++++++++++++++++++++++++++++-
+ 1 file changed, 669 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/shell32/tests/shelldispatch.c b/dlls/shell32/tests/shelldispatch.c
+index d6a64f2..480db78 100644
+--- a/dlls/shell32/tests/shelldispatch.c
++++ b/dlls/shell32/tests/shelldispatch.c
+@@ -21,6 +21,7 @@
+ #define COBJMACROS
+ #include "shldisp.h"
+ #include "shlobj.h"
++#include "shellapi.h"
+ #include "shlwapi.h"
+ #include "winsvc.h"
+ 
+@@ -759,9 +760,7 @@ static void test_items(void)
+     }
+ 
+     r = FolderItems__NewEnum(items, &unk);
+-    todo_wine
+     ok(r == S_OK, "FolderItems::_NewEnum failed: %08lx\n", r);
+-    todo_wine
+     ok(!!unk, "unk is null\n");
+     if (unk) IUnknown_Release(unk);
+ 
+@@ -1567,6 +1566,671 @@ static void test_ShellExecute(void)
+     IShellDispatch2_Release(sd);
+ }
+ 
++/* A minimal ZIP writer, so that the tests do not depend on binary files. */
++struct zip_test_entry
++{
++    const char *name;
++    const char *data;      /* NULL for a directory entry */
++    WORD method;           /* 0: stored, 8: deflate */
++    const BYTE *deflated;  /* deflate stream of 'data'; if NULL, a "stored" deflate block is built */
++    DWORD deflated_size;
++};
++
++static DWORD test_crc32(const BYTE *data, DWORD size)
++{
++    DWORD crc = 0xffffffff, i;
++    int bit;
++
++    for (i = 0; i < size; i++)
++    {
++        crc ^= data[i];
++        for (bit = 0; bit < 8; bit++)
++            crc = (crc >> 1) ^ (0xedb88320 & (0 - (crc & 1)));
++    }
++    return ~crc;
++}
++
++struct zip_buffer
++{
++    BYTE *data;
++    DWORD size;
++};
++
++static void zip_put(struct zip_buffer *buf, const void *data, DWORD size)
++{
++    buf->data = realloc(buf->data, buf->size + size);
++    memcpy(buf->data + buf->size, data, size);
++    buf->size += size;
++}
++
++static void zip_put16(struct zip_buffer *buf, WORD value)
++{
++    zip_put(buf, &value, 2);
++}
++
++static void zip_put32(struct zip_buffer *buf, DWORD value)
++{
++    zip_put(buf, &value, 4);
++}
++
++static void zip_put64(struct zip_buffer *buf, ULONGLONG value)
++{
++    zip_put(buf, &value, 8);
++}
++
++static void write_test_zip(const WCHAR *path, const struct zip_test_entry *entries, UINT count, BOOL zip64)
++{
++    struct zip_buffer file = { 0 }, cd = { 0 };
++    DWORD *offsets, written, cd_offset;
++    HANDLE handle;
++    UINT i;
++
++    offsets = calloc(count, sizeof(*offsets));
++    for (i = 0; i < count; i++)
++    {
++        const struct zip_test_entry *e = &entries[i];
++        DWORD size = e->data ? strlen(e->data) : 0, crc = test_crc32((const BYTE *)e->data, size);
++        BYTE *comp = NULL;
++        DWORD comp_size = size;
++        WORD name_len = strlen(e->name);
++
++        if (e->method == 8 && e->deflated)
++        {
++            comp = malloc(e->deflated_size);
++            memcpy(comp, e->deflated, e->deflated_size);
++            comp_size = e->deflated_size;
++        }
++        else if (e->method == 8)
++        {
++            /* a final "stored" deflate block */
++            comp_size = size + 5;
++            comp = malloc(comp_size);
++            comp[0] = 1;
++            comp[1] = size & 0xff;
++            comp[2] = size >> 8;
++            comp[3] = ~size & 0xff;
++            comp[4] = (~size >> 8) & 0xff;
++            memcpy(comp + 5, e->data, size);
++        }
++
++        offsets[i] = file.size;
++        zip_put32(&file, 0x04034b50);
++        zip_put16(&file, zip64 ? 45 : 20);
++        zip_put16(&file, 0);
++        zip_put16(&file, e->method);
++        zip_put16(&file, 0x6000); /* 12:00 */
++        zip_put16(&file, (46 << 9) | (6 << 5) | 15); /* 2026-06-15 */
++        zip_put32(&file, crc);
++        zip_put32(&file, zip64 ? 0xffffffff : comp_size);
++        zip_put32(&file, zip64 ? 0xffffffff : size);
++        zip_put16(&file, name_len);
++        zip_put16(&file, zip64 ? 20 : 0);
++        zip_put(&file, e->name, name_len);
++        if (zip64)
++        {
++            zip_put16(&file, 1);
++            zip_put16(&file, 16);
++            zip_put64(&file, size);
++            zip_put64(&file, comp_size);
++        }
++        zip_put(&file, comp ? comp : (const BYTE *)e->data, comp_size);
++
++        zip_put32(&cd, 0x02014b50);
++        zip_put16(&cd, zip64 ? 45 : 20);
++        zip_put16(&cd, zip64 ? 45 : 20);
++        zip_put16(&cd, 0);
++        zip_put16(&cd, e->method);
++        zip_put16(&cd, 0x6000);
++        zip_put16(&cd, (46 << 9) | (6 << 5) | 15);
++        zip_put32(&cd, crc);
++        zip_put32(&cd, zip64 ? 0xffffffff : comp_size);
++        zip_put32(&cd, zip64 ? 0xffffffff : size);
++        zip_put16(&cd, name_len);
++        zip_put16(&cd, zip64 ? 28 : 0);
++        zip_put16(&cd, 0);
++        zip_put16(&cd, 0);
++        zip_put16(&cd, 0);
++        zip_put32(&cd, e->data ? FILE_ATTRIBUTE_ARCHIVE : FILE_ATTRIBUTE_DIRECTORY);
++        zip_put32(&cd, zip64 ? 0xffffffff : offsets[i]);
++        zip_put(&cd, e->name, name_len);
++        if (zip64)
++        {
++            zip_put16(&cd, 1);
++            zip_put16(&cd, 24);
++            zip_put64(&cd, size);
++            zip_put64(&cd, comp_size);
++            zip_put64(&cd, offsets[i]);
++        }
++        free(comp);
++    }
++
++    cd_offset = file.size;
++    zip_put(&file, cd.data, cd.size);
++
++    if (zip64)
++    {
++        DWORD eocd64_offset = file.size;
++
++        zip_put32(&file, 0x06064b50);
++        zip_put64(&file, 44);
++        zip_put16(&file, 45);
++        zip_put16(&file, 45);
++        zip_put32(&file, 0);
++        zip_put32(&file, 0);
++        zip_put64(&file, count);
++        zip_put64(&file, count);
++        zip_put64(&file, cd.size);
++        zip_put64(&file, cd_offset);
++
++        zip_put32(&file, 0x07064b50);
++        zip_put32(&file, 0);
++        zip_put64(&file, eocd64_offset);
++        zip_put32(&file, 1);
++    }
++
++    zip_put32(&file, 0x06054b50);
++    zip_put16(&file, 0);
++    zip_put16(&file, 0);
++    zip_put16(&file, zip64 ? 0xffff : count);
++    zip_put16(&file, zip64 ? 0xffff : count);
++    zip_put32(&file, zip64 ? 0xffffffff : cd.size);
++    zip_put32(&file, zip64 ? 0xffffffff : cd_offset);
++    zip_put16(&file, 0);
++
++    handle = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
++    ok(handle != INVALID_HANDLE_VALUE, "Failed to create %s, error %lu.\n", wine_dbgstr_w(path), GetLastError());
++    WriteFile(handle, file.data, file.size, &written, NULL);
++    ok(written == file.size, "Failed to write %s.\n", wine_dbgstr_w(path));
++    CloseHandle(handle);
++
++    free(file.data);
++    free(cd.data);
++    free(offsets);
++}
++
++static void path_append(WCHAR *buf, const WCHAR *dir, const WCHAR *name)
++{
++    size_t len = wcslen(dir);
++
++    swprintf(buf, MAX_PATH, len && dir[len - 1] == '\\' ? L"%s%s" : L"%s\\%s", dir, name);
++}
++
++/* Windows extracts on another thread, so wait for the files to appear. */
++static BOOL wait_for_file(const WCHAR *path)
++{
++    int i;
++
++    for (i = 0; i < 100; i++)
++    {
++        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
++            return TRUE;
++        Sleep(100);
++    }
++    return FALSE;
++}
++
++#define check_file_contents(a, b) _check_file_contents(__LINE__, a, b)
++static void _check_file_contents(unsigned line, const WCHAR *path, const char *expected)
++{
++    char buffer[1024];
++    DWORD read = 0;
++    HANDLE handle;
++    int i;
++
++    /* the file may exist before it has been written */
++    for (i = 0; i < 50; i++)
++    {
++        handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++        if (handle != INVALID_HANDLE_VALUE)
++        {
++            ReadFile(handle, buffer, sizeof(buffer) - 1, &read, NULL);
++            CloseHandle(handle);
++            if (read == strlen(expected)) break;
++        }
++        Sleep(100);
++    }
++    ok_(__FILE__, line)(handle != INVALID_HANDLE_VALUE, "Failed to open %s, error %lu.\n",
++            wine_dbgstr_w(path), GetLastError());
++    buffer[read] = 0;
++    ok_(__FILE__, line)(!strcmp(buffer, expected), "%s: got %s, expected %s.\n",
++            wine_dbgstr_w(path), wine_dbgstr_a(buffer), wine_dbgstr_a(expected));
++}
++
++static BOOL file_exists(const WCHAR *path)
++{
++    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
++}
++
++static void delete_tree(const WCHAR *path)
++{
++    SHFILEOPSTRUCTW op = { 0 };
++    WCHAR from[MAX_PATH + 1] = { 0 };
++
++    wcscpy(from, path);
++    op.wFunc = FO_DELETE;
++    op.pFrom = from;
++    op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
++    SHFileOperationW(&op);
++}
++
++static Folder *get_namespace(IShellDispatch *sd, const WCHAR *path)
++{
++    Folder *folder = NULL;
++    VARIANT var;
++    HRESULT hr;
++
++    variant_set_string(&var, path);
++    hr = IShellDispatch_NameSpace(sd, var, &folder);
++    ok(hr == S_OK, "NameSpace(%s) failed: %#lx.\n", wine_dbgstr_w(path), hr);
++    VariantClear(&var);
++    return folder;
++}
++
++static HRESULT copy_here(Folder *dest, IDispatch *items, LONG flags)
++{
++    VARIANT item, options;
++
++    V_VT(&item) = VT_DISPATCH;
++    V_DISPATCH(&item) = items;
++    V_VT(&options) = VT_I4;
++    V_I4(&options) = flags;
++    return Folder_CopyHere(dest, item, options);
++}
++
++#define COPY_FLAGS (FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR)
++
++static const BYTE deflated_file2[] =
++{
++    0x0b, 0xc9, 0xc8, 0x2c, 0x56, 0x00, 0xa2, 0x92, 0x8c, 0x54, 0x85, 0xe2, 0xd4, 0xe4, 0xfc, 0xbc,
++    0x14, 0x85, 0xb4, 0xcc, 0x9c, 0x54, 0x1d, 0x85, 0xe4, 0xfc, 0xdc, 0x82, 0xa2, 0xd4, 0xe2, 0xe2,
++    0xd4, 0x14, 0x85, 0xf2, 0xcc, 0x92, 0x0c, 0x85, 0x94, 0xd4, 0xb4, 0x9c, 0xc4, 0x92, 0x54, 0x3d,
++    0x85, 0x90, 0x41, 0xa9, 0x03, 0x00
++};
++
++#define FILE2_DATA "This is the second file, compressed with deflate. " \
++                   "This is the second file, compressed with deflate. " \
++                   "This is the second file, compressed with deflate. " \
++                   "This is the second file, compressed with deflate. "
++
++static const struct zip_test_entry test_zip_entries[] =
++{
++    { "file1.txt", "Hello, world!\r\n", 0 },
++    { "dir/", NULL, 0 },
++    { "dir/file2.txt", FILE2_DATA, 8, deflated_file2, sizeof(deflated_file2) },
++    /* "dir2" and "dir2/sub" only exist implicitly */
++    { "dir2/sub/file3.txt", "third file", 8 },
++};
++
++static void test_zip_extract(void)
++{
++    WCHAR base[MAX_PATH], zip_path[MAX_PATH], out[MAX_PATH], path[MAX_PATH], path2[MAX_PATH];
++    Folder *zip_folder, *dest, *sub;
++    FolderItems *items, *sub_items;
++    FolderItem *item;
++    IShellDispatch *sd;
++    IDispatch *disp;
++    VARIANT_BOOL b;
++    IUnknown *unk;
++    IEnumVARIANT *enumvar;
++    VARIANT var, vars[4];
++    ULONG fetched;
++    LONG count, i;
++    HRESULT hr;
++    BSTR str;
++
++    hr = CoCreateInstance(&CLSID_Shell, NULL, CLSCTX_INPROC_SERVER, &IID_IShellDispatch, (void **)&sd);
++    ok(hr == S_OK, "Failed to create IShellDispatch, hr %#lx.\n", hr);
++
++    GetTempPathW(MAX_PATH, path);
++    path_append(base, path, L"winetest_zip");
++    delete_tree(base);
++    CreateDirectoryW(base, NULL);
++    path_append(zip_path, base, L"test.zip");
++    path_append(out, base, L"out");
++    CreateDirectoryW(out, NULL);
++
++    write_test_zip(zip_path, test_zip_entries, ARRAY_SIZE(test_zip_entries), FALSE);
++
++    zip_folder = get_namespace(sd, zip_path);
++    if (!zip_folder)
++    {
++        win_skip("ZIP folders are not supported.\n");
++        goto done;
++    }
++
++    hr = Folder_get_Title(zip_folder, &str);
++    ok(hr == S_OK, "get_Title failed: %#lx.\n", hr);
++    /* Windows may hide the extension */
++    ok(!wcscmp(str, L"test.zip") || !wcscmp(str, L"test"), "Got title %s.\n", wine_dbgstr_w(str));
++    SysFreeString(str);
++
++    hr = Folder_Items(zip_folder, &items);
++    ok(hr == S_OK, "Items failed: %#lx.\n", hr);
++    count = 0;
++    hr = FolderItems_get_Count(items, &count);
++    ok(hr == S_OK, "get_Count failed: %#lx.\n", hr);
++    ok(count == 3, "Got %ld items.\n", count);
++
++    for (i = 0; i < count; i++)
++    {
++        WCHAR expected_path[MAX_PATH];
++        BSTR name;
++
++        V_VT(&var) = VT_I4;
++        V_I4(&var) = i;
++        item = NULL;
++        hr = FolderItems_Item(items, var, &item);
++        ok(hr == S_OK && item, "Item(%ld) failed: %#lx.\n", i, hr);
++        if (!item) continue;
++
++        hr = FolderItem_get_Name(item, &name);
++        ok(hr == S_OK, "get_Name failed: %#lx.\n", hr);
++        hr = FolderItem_get_Path(item, &str);
++        ok(hr == S_OK, "get_Path failed: %#lx.\n", hr);
++        hr = FolderItem_get_IsFolder(item, &b);
++        ok(hr == S_OK, "get_IsFolder failed: %#lx.\n", hr);
++
++        if (!wcscmp(name, L"file1.txt") || !wcscmp(name, L"file1"))
++        {
++            path_append(expected_path, zip_path, L"file1.txt");
++            ok(b == VARIANT_FALSE, "file1.txt is a folder.\n");
++        }
++        else
++        {
++            ok(!wcscmp(name, L"dir") || !wcscmp(name, L"dir2"), "Unexpected item %s.\n", wine_dbgstr_w(name));
++            path_append(expected_path, zip_path, name);
++            ok(b == VARIANT_TRUE, "%s is not a folder.\n", wine_dbgstr_w(name));
++        }
++        ok(!wcsicmp(str, expected_path), "Got path %s, expected %s.\n", wine_dbgstr_w(str), wine_dbgstr_w(expected_path));
++
++        SysFreeString(name);
++        SysFreeString(str);
++        FolderItem_Release(item);
++    }
++
++    /* enumeration, as used by "For Each" */
++    hr = FolderItems__NewEnum(items, &unk);
++    ok(hr == S_OK, "_NewEnum failed: %#lx.\n", hr);
++    hr = IUnknown_QueryInterface(unk, &IID_IEnumVARIANT, (void **)&enumvar);
++    ok(hr == S_OK, "Failed to get IEnumVARIANT: %#lx.\n", hr);
++    IUnknown_Release(unk);
++    fetched = 0;
++    hr = IEnumVARIANT_Next(enumvar, 4, vars, &fetched);
++    ok(hr == S_FALSE, "Next returned %#lx.\n", hr);
++    ok(fetched == 3, "Got %lu items.\n", fetched);
++    for (i = 0; i < fetched; i++)
++    {
++        ok(V_VT(&vars[i]) == VT_DISPATCH, "Got type %d.\n", V_VT(&vars[i]));
++        VariantClear(&vars[i]);
++    }
++    IEnumVARIANT_Release(enumvar);
++
++    /* extract everything, the usual Shell.Application pattern */
++    dest = get_namespace(sd, out);
++    hr = copy_here(dest, (IDispatch *)items, COPY_FLAGS);
++    ok(hr == S_OK, "CopyHere failed: %#lx.\n", hr);
++
++    path_append(path, out, L"dir2\\sub\\file3.txt");
++    ok(wait_for_file(path), "%s was not extracted.\n", wine_dbgstr_w(path));
++    check_file_contents(path, "third file");
++    path_append(path, out, L"file1.txt");
++    check_file_contents(path, "Hello, world!\r\n");
++    path_append(path, out, L"dir\\file2.txt");
++    check_file_contents(path, FILE2_DATA);
++    path_append(path, out, L"dir");
++    ok(GetFileAttributesW(path) & FILE_ATTRIBUTE_DIRECTORY, "dir is not a directory.\n");
++
++    /* existing files are replaced with FOF_NOCONFIRMATION */
++    path_append(path, out, L"file1.txt");
++    {
++        HANDLE handle = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
++        DWORD written;
++
++        WriteFile(handle, "old", 3, &written, NULL);
++        CloseHandle(handle);
++    }
++    variant_set_string(&var, L"file1.txt");
++    item = NULL;
++    hr = FolderItems_Item(items, var, &item);
++    VariantClear(&var);
++    ok(hr == S_OK && item, "Item(\"file1.txt\") failed: %#lx.\n", hr);
++    if (item)
++    {
++        hr = copy_here(dest, (IDispatch *)item, COPY_FLAGS);
++        ok(hr == S_OK, "CopyHere failed: %#lx.\n", hr);
++        check_file_contents(path, "Hello, world!\r\n");
++        FolderItem_Release(item);
++    }
++
++    /* a directory inside the archive */
++    path_append(path, zip_path, L"dir");
++    sub = get_namespace(sd, path);
++    ok(!!sub, "No folder for %s.\n", wine_dbgstr_w(path));
++    if (sub)
++    {
++        hr = Folder_Items(sub, &sub_items);
++        ok(hr == S_OK, "Items failed: %#lx.\n", hr);
++        count = 0;
++        FolderItems_get_Count(sub_items, &count);
++        ok(count == 1, "Got %ld items.\n", count);
++        FolderItems_Release(sub_items);
++        Folder_Release(sub);
++    }
++
++    /* FolderItem.GetFolder of a directory of the archive */
++    str = SysAllocString(L"dir2");
++    hr = Folder_ParseName(zip_folder, str, &item);
++    SysFreeString(str);
++    ok(hr == S_OK, "ParseName failed: %#lx.\n", hr);
++    if (hr == S_OK)
++    {
++        hr = FolderItem_get_GetFolder(item, &disp);
++        ok(hr == S_OK, "GetFolder failed: %#lx.\n", hr);
++        if (hr == S_OK)
++        {
++            hr = IDispatch_QueryInterface(disp, &IID_Folder, (void **)&sub);
++            ok(hr == S_OK, "Not a Folder: %#lx.\n", hr);
++            hr = Folder_Items(sub, &sub_items);
++            ok(hr == S_OK, "Items failed: %#lx.\n", hr);
++            count = 0;
++            FolderItems_get_Count(sub_items, &count);
++            ok(count == 1, "Got %ld items.\n", count);
++
++            /* extracting a single directory keeps its subdirectories */
++            path_append(path, base, L"out_sub");
++            CreateDirectoryW(path, NULL);
++            Folder_Release(dest);
++            dest = get_namespace(sd, path);
++            hr = copy_here(dest, (IDispatch *)sub_items, COPY_FLAGS);
++            ok(hr == S_OK, "CopyHere failed: %#lx.\n", hr);
++            path_append(path2, path, L"sub\\file3.txt");
++            ok(wait_for_file(path2), "%s was not extracted.\n", wine_dbgstr_w(path2));
++            check_file_contents(path2, "third file");
++
++            FolderItems_Release(sub_items);
++            Folder_Release(sub);
++            IDispatch_Release(disp);
++        }
++        FolderItem_Release(item);
++    }
++
++    Folder_Release(dest);
++    FolderItems_Release(items);
++    Folder_Release(zip_folder);
++
++    /* ZIP64 records */
++    path_append(zip_path, base, L"test64.zip");
++    write_test_zip(zip_path, test_zip_entries, ARRAY_SIZE(test_zip_entries), TRUE);
++    path_append(out, base, L"out64");
++    CreateDirectoryW(out, NULL);
++    zip_folder = get_namespace(sd, zip_path);
++    dest = get_namespace(sd, out);
++    if (zip_folder && dest)
++    {
++        hr = Folder_Items(zip_folder, &items);
++        ok(hr == S_OK, "Items failed: %#lx.\n", hr);
++        hr = copy_here(dest, (IDispatch *)items, COPY_FLAGS);
++        ok(hr == S_OK, "CopyHere failed: %#lx.\n", hr);
++        path_append(path, out, L"dir\\file2.txt");
++        ok(wait_for_file(path), "%s was not extracted.\n", wine_dbgstr_w(path));
++        check_file_contents(path, FILE2_DATA);
++        FolderItems_Release(items);
++    }
++    if (dest) Folder_Release(dest);
++    if (zip_folder) Folder_Release(zip_folder);
++
++done:
++    delete_tree(base);
++    IShellDispatch_Release(sd);
++}
++
++static void test_zip_path_traversal(void)
++{
++    static const struct zip_test_entry entries[] =
++    {
++        { "safe.txt", "safe", 0 },
++        { "../evil1.txt", "evil", 0 },
++        { "..\\evil2.txt", "evil", 0 },
++        { "sub/../../evil3.txt", "evil", 0 },
++        { "/evil4.txt", "evil", 0 },
++        { "C:evil5.txt", "evil", 0 },
++        { ". ./evil6.txt", "evil", 0 },
++    };
++    WCHAR base[MAX_PATH], zip_path[MAX_PATH], out[MAX_PATH], path[MAX_PATH];
++    Folder *zip_folder, *dest;
++    FolderItems *items;
++    IShellDispatch *sd;
++    HRESULT hr;
++    int i;
++
++    hr = CoCreateInstance(&CLSID_Shell, NULL, CLSCTX_INPROC_SERVER, &IID_IShellDispatch, (void **)&sd);
++    ok(hr == S_OK, "Failed to create IShellDispatch, hr %#lx.\n", hr);
++
++    GetTempPathW(MAX_PATH, path);
++    path_append(base, path, L"winetest_zip2");
++    delete_tree(base);
++    CreateDirectoryW(base, NULL);
++    path_append(zip_path, base, L"evil.zip");
++    path_append(out, base, L"out");
++    CreateDirectoryW(out, NULL);
++    write_test_zip(zip_path, entries, ARRAY_SIZE(entries), FALSE);
++
++    zip_folder = get_namespace(sd, zip_path);
++    dest = get_namespace(sd, out);
++    if (!zip_folder || !dest)
++    {
++        win_skip("ZIP folders are not supported.\n");
++        goto done;
++    }
++
++    hr = Folder_Items(zip_folder, &items);
++    ok(hr == S_OK, "Items failed: %#lx.\n", hr);
++    hr = copy_here(dest, (IDispatch *)items, COPY_FLAGS);
++    ok(hr == S_OK, "CopyHere failed: %#lx.\n", hr);
++
++    /* How Windows treats these entries (skipped, renamed or an error) is not verified;
++     * what matters is that nothing is written outside of the destination. */
++    path_append(path, out, L"safe.txt");
++    ok(wait_for_file(path) || broken(TRUE), "safe.txt was not extracted.\n");
++    Sleep(200);
++    for (i = 1; i <= 6; i++)
++    {
++        WCHAR name[32];
++
++        swprintf(name, ARRAY_SIZE(name), L"evil%d.txt", i);
++        path_append(path, base, name);
++        ok(!file_exists(path), "%s was extracted outside of the destination.\n", wine_dbgstr_w(path));
++        GetTempPathW(MAX_PATH, path);
++        wcscat(path, name);
++        ok(!file_exists(path), "%s was extracted outside of the destination.\n", wine_dbgstr_w(path));
++        swprintf(path, ARRAY_SIZE(path), L"C:\\%s", name);
++        ok(!file_exists(path), "%s was extracted outside of the destination.\n", wine_dbgstr_w(path));
++    }
++    FolderItems_Release(items);
++
++done:
++    if (dest) Folder_Release(dest);
++    if (zip_folder) Folder_Release(zip_folder);
++    delete_tree(base);
++    IShellDispatch_Release(sd);
++}
++
++static void test_CopyHere_files(void)
++{
++    WCHAR base[MAX_PATH], src[MAX_PATH], out[MAX_PATH], path[MAX_PATH];
++    Folder *src_folder, *dest;
++    FolderItem *item;
++    IShellDispatch *sd;
++    VARIANT var, options;
++    HANDLE handle;
++    DWORD written;
++    HRESULT hr;
++    BSTR str;
++
++    hr = CoCreateInstance(&CLSID_Shell, NULL, CLSCTX_INPROC_SERVER, &IID_IShellDispatch, (void **)&sd);
++    ok(hr == S_OK, "Failed to create IShellDispatch, hr %#lx.\n", hr);
++
++    GetTempPathW(MAX_PATH, path);
++    path_append(base, path, L"winetest_copyhere");
++    delete_tree(base);
++    CreateDirectoryW(base, NULL);
++    path_append(src, base, L"src");
++    path_append(out, base, L"out");
++    CreateDirectoryW(src, NULL);
++    CreateDirectoryW(out, NULL);
++
++    path_append(path, src, L"a.txt");
++    handle = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
++    WriteFile(handle, "aaa", 3, &written, NULL);
++    CloseHandle(handle);
++    path_append(path, src, L"b.txt");
++    handle = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
++    WriteFile(handle, "bbb", 3, &written, NULL);
++    CloseHandle(handle);
++
++    dest = get_namespace(sd, out);
++    src_folder = get_namespace(sd, src);
++    if (!dest || !src_folder)
++        goto done;
++
++    /* a path */
++    path_append(path, src, L"a.txt");
++    variant_set_string(&var, path);
++    V_VT(&options) = VT_I4;
++    V_I4(&options) = COPY_FLAGS;
++    hr = Folder_CopyHere(dest, var, options);
++    ok(hr == S_OK, "CopyHere failed: %#lx.\n", hr);
++    VariantClear(&var);
++    path_append(path, out, L"a.txt");
++    ok(wait_for_file(path), "a.txt was not copied.\n");
++    check_file_contents(path, "aaa");
++
++    /* a FolderItem */
++    str = SysAllocString(L"b.txt");
++    hr = Folder_ParseName(src_folder, str, &item);
++    SysFreeString(str);
++    ok(hr == S_OK, "ParseName failed: %#lx.\n", hr);
++    if (hr == S_OK)
++    {
++        hr = copy_here(dest, (IDispatch *)item, COPY_FLAGS);
++        ok(hr == S_OK, "CopyHere failed: %#lx.\n", hr);
++        path_append(path, out, L"b.txt");
++        ok(wait_for_file(path), "b.txt was not copied.\n");
++        check_file_contents(path, "bbb");
++        FolderItem_Release(item);
++    }
++
++    /* the source file is left alone */
++    path_append(path, src, L"a.txt");
++    ok(file_exists(path), "a.txt was moved.\n");
++
++done:
++    if (dest) Folder_Release(dest);
++    if (src_folder) Folder_Release(src_folder);
++    delete_tree(base);
++    IShellDispatch_Release(sd);
++}
++
+ START_TEST(shelldispatch)
+ {
+     HRESULT r;
+@@ -1586,6 +2250,9 @@ START_TEST(shelldispatch)
+     test_Verbs();
+     test_ShellLinkObject();
+     test_ShellExecute();
++    test_zip_extract();
++    test_zip_path_traversal();
++    test_CopyHere_files();
+ 
+     CoUninitialize();
+ }

@@ -1,0 +1,1258 @@
+From 15c9b8d048b319846329ebc4f3096432553d8997 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 20:13:14 +0100
+Subject: [PATCH] shell32: Bind to ZIP archives as shell folders and copy items
+ with IFileOperation.
+
+Installers such as SOLIDWORKS 2027's unpack ZIP archives the way Windows
+lets them: they bind to the archive as an IShellFolder, enumerate it, wrap
+each child with SHCreateItemWithParent() and copy it with
+IFileOperation::CopyItem(). Wine refused to bind to any file, and
+SHCreateItemWithParent() and CopyItem() were stubs, so the SOLIDWORKS
+install failed with HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) and rolled
+back.
+
+Add a shell folder for the directories of ZIP archives, built on the
+archive reader the shell dispatch objects use, and bind to it for .zip
+files. Implement SHCreateItemWithParent(), and IFileOperation::CopyItem()
+and CopyItems(), which copy file system items with SHFileOperationW() and
+extract items of ZIP archives, reporting to progress sinks like MoveItem.
+---
+ dlls/shell32/Makefile.in           |   3 +-
+ dlls/shell32/shellitem.c           |  17 +-
+ dlls/shell32/shlfileop.c           | 187 +++++++++-
+ dlls/shell32/shlfolder.c           |  19 +-
+ dlls/shell32/tests/shelldispatch.c | 280 ++++++++++++++
+ dlls/shell32/zipfolder.c           |   7 +
+ dlls/shell32/zipfolder.h           |   7 +
+ dlls/shell32/zipshellfolder.c      | 563 +++++++++++++++++++++++++++++
+ include/shobjidl.idl               |   1 +
+ 9 files changed, 1076 insertions(+), 8 deletions(-)
+ create mode 100644 dlls/shell32/zipshellfolder.c
+
+diff --git a/dlls/shell32/Makefile.in b/dlls/shell32/Makefile.in
+index 7b05fade8b..812cf1496e 100644
+--- a/dlls/shell32/Makefile.in
++++ b/dlls/shell32/Makefile.in
+@@ -104,4 +104,5 @@ SOURCES = \
+ 	shlview_cmenu.c \
+ 	shpolicy.c \
+ 	systray.c \
+-	zipfolder.c
++	zipfolder.c \
++	zipshellfolder.c
+diff --git a/dlls/shell32/shellitem.c b/dlls/shell32/shellitem.c
+index 93a60d63bd..28fb46ebc9 100644
+--- a/dlls/shell32/shellitem.c
++++ b/dlls/shell32/shellitem.c
+@@ -772,9 +772,22 @@ HRESULT WINAPI SHCreateItemFromIDList(PCIDLIST_ABSOLUTE pidl, REFIID riid, void
+ HRESULT WINAPI SHCreateItemWithParent(PCIDLIST_ABSOLUTE pidl_parent, IShellFolder *psf,
+                                 PCUITEMID_CHILD pidl, REFIID riid, void **ppv)
+ {
+-    FIXME("(%p, %p, %p, %s, %p)\n", pidl_parent, psf, pidl, debugstr_guid(riid), ppv);
++    IShellItem *item;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %p, %p, %s, %p)\n", pidl_parent, psf, pidl, debugstr_guid(riid), ppv);
++
++    if (!ppv)
++        return E_INVALIDARG;
++    *ppv = NULL;
++    if (!pidl || (!pidl_parent && !psf))
++        return E_INVALIDARG;
++
++    if (FAILED(hr = SHCreateShellItem(pidl_parent, psf, pidl, &item)))
++        return hr;
++    hr = IShellItem_QueryInterface(item, riid, ppv);
++    IShellItem_Release(item);
++    return hr;
+ }
+ 
+ HRESULT WINAPI SHCreateItemInKnownFolder(REFKNOWNFOLDERID rfid, DWORD flags,
+diff --git a/dlls/shell32/shlfileop.c b/dlls/shell32/shlfileop.c
+index 16074d51f2..bc2353b261 100644
+--- a/dlls/shell32/shlfileop.c
++++ b/dlls/shell32/shlfileop.c
+@@ -40,6 +40,7 @@
+ #define NO_SHLWAPI_STREAM
+ #include "shlwapi.h"
+ #include "shell32_main.h"
++#include "zipfolder.h"
+ #include "shfldr.h"
+ #include "sherrors.h"
+ #include "wine/debug.h"
+@@ -1692,6 +1693,7 @@ HRESULT WINAPI SHMultiFileProperties(IDataObject *pdtobj, DWORD flags)
+ enum copy_engine_opcode
+ {
+     COPY_ENGINE_MOVE,
++    COPY_ENGINE_COPY,
+     COPY_ENGINE_REMOVE_DIRECTORY_SILENT,
+ };
+ 
+@@ -1982,6 +1984,121 @@ static HRESULT copy_engine_move(struct file_operation *operation, struct copy_en
+     return COPYENGINE_S_NOT_HANDLED;
+ }
+ 
++static HRESULT notify_pre_copy_item(IFileOperationProgressSink *sink, struct file_operation *operations,
++        struct copy_engine_operation *op, void *context)
++{
++    struct notify_move_item_param *p = context;
++
++    return IFileOperationProgressSink_PreCopyItem(sink, op->tsf, p->item, op->folder, op->name);
++}
++
++static HRESULT notify_post_copy_item(IFileOperationProgressSink *sink, struct file_operation *operations,
++        struct copy_engine_operation *op, void *context)
++{
++    struct notify_move_item_param *p = context;
++
++    return IFileOperationProgressSink_PostCopyItem(sink, op->tsf, p->item, op->folder, op->name, p->result,
++            p->new_item);
++}
++
++/* Copies a file system item, or an item of a ZIP archive, into op->folder. */
++static HRESULT copy_engine_copy(struct file_operation *operation, struct copy_engine_operation *op,
++        IShellItem **new_item)
++{
++    WCHAR *src = NULL, *dest = NULL, *zip_file = NULL, *inner = NULL, *from = NULL, *to = NULL;
++    const WCHAR *name, *base;
++    struct zip_archive *zip;
++    size_t len;
++    HRESULT hr;
++    DWORD attrs;
++    int ret;
++
++    *new_item = NULL;
++    if (FAILED(hr = SHGetNameFromIDList(op->item_pidl, SIGDN_DESKTOPABSOLUTEPARSING, &src)))
++        return hr;
++    if (FAILED(hr = IShellItem_GetDisplayName(op->folder, SIGDN_FILESYSPATH, &dest)))
++        goto done;
++
++    base = StrRChrW(src, NULL, '\\');
++    base = base ? base + 1 : src;
++    name = *op->name ? op->name : base;
++
++    attrs = GetFileAttributesW(dest);
++    if (attrs == INVALID_FILE_ATTRIBUTES)
++    {
++        if ((ret = SHCreateDirectoryExW(NULL, dest, NULL)) && ret != ERROR_ALREADY_EXISTS)
++        {
++            hr = HRESULT_FROM_WIN32(ret);
++            goto done;
++        }
++    }
++    else if (!(attrs & FILE_ATTRIBUTE_DIRECTORY))
++    {
++        hr = HRESULT_FROM_WIN32(ERROR_DIRECTORY);
++        goto done;
++    }
++
++    len = wcslen(dest) + 1 + wcslen(name) + 2;
++    if (!(to = calloc(len, sizeof(WCHAR))))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    PathCombineW(to, dest, name);
++
++    if (zip_split_path(src, &zip_file, &inner) && *inner)
++    {
++        /* an item inside a ZIP archive: extract it */
++        TRACE("extracting %s from %s to %s\n", debugstr_w(inner), debugstr_w(zip_file), debugstr_w(dest));
++        if (wcsicmp(name, base))
++        {
++            FIXME("renaming %s to %s while extracting it is not supported\n", debugstr_w(base), debugstr_w(name));
++            hr = E_NOTIMPL;
++            goto done;
++        }
++        if (SUCCEEDED(hr = zip_archive_open(zip_file, &zip)))
++        {
++            hr = zip_archive_extract(zip, inner, dest, FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT);
++            zip_archive_close(zip);
++        }
++    }
++    else
++    {
++        SHFILEOPSTRUCTW fileop = {0};
++
++        /* SHFileOperationW takes lists of names ending with two nulls */
++        if (!(from = calloc(wcslen(src) + 2, sizeof(WCHAR))))
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
++        wcscpy(from, src);
++        fileop.wFunc = FO_COPY;
++        fileop.pFrom = from;
++        fileop.pTo = to;
++        fileop.fFlags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_SILENT;
++        if ((ret = SHFileOperationW(&fileop)))
++        {
++            WARN("copying %s to %s failed, error %#x\n", debugstr_w(src), debugstr_w(to), ret);
++            hr = E_FAIL;
++        }
++        else if (fileop.fAnyOperationsAborted)
++            hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++    }
++
++    if (SUCCEEDED(hr) && FAILED(SHCreateItemFromParsingName(to, NULL, &IID_IShellItem, (void **)new_item)))
++        *new_item = NULL;
++
++done:
++    CoTaskMemFree(src);
++    CoTaskMemFree(dest);
++    free(zip_file);
++    free(inner);
++    free(from);
++    free(to);
++    return hr;
++}
++
+ static HRESULT perform_file_operations(struct file_operation *operation)
+ {
+     struct copy_engine_operation *op;
+@@ -2037,6 +2154,29 @@ static HRESULT perform_file_operations(struct file_operation *operation)
+                     IShellItem_Release(p.new_item);
+                 break;
+             }
++
++            case COPY_ENGINE_COPY:
++            {
++                struct notify_move_item_param p;
++
++                p.new_item = NULL;
++                if (FAILED(hr = SHCreateItemFromIDList(op->item_pidl, &IID_IShellItem, (void**)&p.item)))
++                    break;
++                if (FAILED((hr = file_operation_notify(operation, op, FALSE, &p, notify_pre_copy_item))))
++                {
++                    IShellItem_Release(p.item);
++                    return hr;
++                }
++                p.result = copy_engine_copy(operation, op, &p.new_item);
++                hr = file_operation_notify(operation, op, TRUE, &p, notify_post_copy_item);
++                IShellItem_Release(p.item);
++                if (p.new_item)
++                    IShellItem_Release(p.new_item);
++                if (FAILED(hr))
++                    return hr;
++                hr = p.result;
++                break;
++            }
+         }
+         set_file_operation_progress(operation, list_count(&operation->ops), operation->progress_sofar + 1);
+         TRACE("op %d, hr %#lx.\n", op->opcode, hr);
+@@ -2232,16 +2372,55 @@ static HRESULT WINAPI file_operation_MoveItems(IFileOperation *iface, IUnknown *
+ static HRESULT WINAPI file_operation_CopyItem(IFileOperation *iface, IShellItem *item, IShellItem *folder,
+         LPCWSTR name, IFileOperationProgressSink *sink)
+ {
+-    FIXME("(%p, %p, %p, %s, %p): stub.\n", iface, item, folder, debugstr_w(name), sink);
++    TRACE("(%p, %p, %p, %s, %p).\n", iface, item, folder, debugstr_w(name), sink);
+ 
+-    return E_NOTIMPL;
++    if (!folder || !item)
++        return E_INVALIDARG;
++
++    return add_operation(impl_from_IFileOperation(iface), COPY_ENGINE_COPY, item, folder, name, sink,
++            TSF_COPY_LOCALIZED_NAME | TSF_COPY_WRITE_TIME | TSF_COPY_CREATION_TIME | TSF_OVERWRITE_EXIST, NULL);
+ }
+ 
+ static HRESULT WINAPI file_operation_CopyItems(IFileOperation *iface, IUnknown *items, IShellItem *folder)
+ {
+-    FIXME("(%p, %p, %p): stub.\n", iface, items, folder);
++    IShellItemArray *array;
++    IShellItem *item;
++    DWORD count, i;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %p, %p).\n", iface, items, folder);
++
++    if (!items || !folder)
++        return E_INVALIDARG;
++    if (FAILED(IUnknown_QueryInterface(items, &IID_IShellItemArray, (void **)&array)))
++    {
++        IDataObject *data;
++
++        if (SUCCEEDED(IUnknown_QueryInterface(items, &IID_IShellItem, (void **)&item)))
++        {
++            hr = file_operation_CopyItem(iface, item, folder, NULL, NULL);
++            IShellItem_Release(item);
++            return hr;
++        }
++        if (FAILED(hr = IUnknown_QueryInterface(items, &IID_IDataObject, (void **)&data)))
++            return hr;
++        hr = SHCreateShellItemArrayFromDataObject(data, &IID_IShellItemArray, (void **)&array);
++        IDataObject_Release(data);
++        if (FAILED(hr))
++            return hr;
++    }
++    if (SUCCEEDED(hr = IShellItemArray_GetCount(array, &count)))
++    {
++        for (i = 0; i < count && SUCCEEDED(hr); i++)
++        {
++            if (FAILED(hr = IShellItemArray_GetItemAt(array, i, &item)))
++                break;
++            hr = file_operation_CopyItem(iface, item, folder, NULL, NULL);
++            IShellItem_Release(item);
++        }
++    }
++    IShellItemArray_Release(array);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI file_operation_DeleteItem(IFileOperation *iface, IShellItem *item,
+diff --git a/dlls/shell32/shlfolder.c b/dlls/shell32/shlfolder.c
+index 9c653e042e..64c55bd322 100644
+--- a/dlls/shell32/shlfolder.c
++++ b/dlls/shell32/shlfolder.c
+@@ -40,6 +40,7 @@
+ 
+ #include "pidl.h"
+ #include "shell32_main.h"
++#include "zipfolder.h"
+ #include "shlwapi.h"
+ #include "wine/debug.h"
+ #include "shfldr.h"
+@@ -272,8 +273,24 @@ HRESULT SHELL32_BindToChild (LPCITEMIDLIST pidlRoot, const CLSID *clsidChild,
+         /* virtual folder */
+         hr = SHELL32_CoCreateInitSF (pidlRoot, pathRoot, pidlChild, clsid, (LPVOID *)&pSF);
+     } else if (_ILIsValue(pidlChild)) {
+-        /* Don't bind to files */
++        /* Files are not folders, except ZIP archives ("compressed folders") */
++        WCHAR wszFilePath[MAX_PATH], *pwszFileTail = wszFilePath;
++        LPITEMIDLIST pidlAbsolute;
++
+         hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
++        wszFilePath[0] = 0;
++        if (pathRoot) {
++            lstrcpynW(wszFilePath, pathRoot, MAX_PATH);
++            pwszFileTail = PathAddBackslashW(wszFilePath);
++        }
++        if (pwszFileTail &&
++            _ILSimpleGetTextW(pidlChild, pwszFileTail, MAX_PATH - (int)(pwszFileTail - wszFilePath)) &&
++            zip_is_archive_path(wszFilePath) &&
++            (pidlAbsolute = ILCombine(pidlRoot, pidlChild)))
++        {
++            hr = zip_shell_folder_create(wszFilePath, L"", pidlAbsolute, &IID_IShellFolder, (void **)&pSF);
++            ILFree(pidlAbsolute);
++        }
+     } else {
+         /* file system folder */
+         CLSID clsidFolder = *clsidChild;
+diff --git a/dlls/shell32/tests/shelldispatch.c b/dlls/shell32/tests/shelldispatch.c
+index 480db78da8..26cb9eef63 100644
+--- a/dlls/shell32/tests/shelldispatch.c
++++ b/dlls/shell32/tests/shelldispatch.c
+@@ -2084,6 +2084,285 @@ done:
+     IShellDispatch_Release(sd);
+ }
+ 
++struct copy_sink
++{
++    IFileOperationProgressSink IFileOperationProgressSink_iface;
++    LONG ref;
++    unsigned int start, finish, pre_copy, post_copy, failed_copy;
++};
++
++static struct copy_sink *impl_from_copy_sink(IFileOperationProgressSink *iface)
++{
++    return CONTAINING_RECORD(iface, struct copy_sink, IFileOperationProgressSink_iface);
++}
++
++static HRESULT WINAPI copy_sink_QueryInterface(IFileOperationProgressSink *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IFileOperationProgressSink))
++    {
++        *out = iface;
++        IFileOperationProgressSink_AddRef(iface);
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI copy_sink_AddRef(IFileOperationProgressSink *iface)
++{
++    return InterlockedIncrement(&impl_from_copy_sink(iface)->ref);
++}
++
++static ULONG WINAPI copy_sink_Release(IFileOperationProgressSink *iface)
++{
++    return InterlockedDecrement(&impl_from_copy_sink(iface)->ref);
++}
++
++static HRESULT WINAPI copy_sink_StartOperations(IFileOperationProgressSink *iface)
++{
++    impl_from_copy_sink(iface)->start++;
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_FinishOperations(IFileOperationProgressSink *iface, HRESULT result)
++{
++    impl_from_copy_sink(iface)->finish++;
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PreRenameItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *item,
++        LPCWSTR name)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PostRenameItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *item,
++        LPCWSTR name, HRESULT result, IShellItem *new_item)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PreMoveItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *item,
++        IShellItem *folder, LPCWSTR name)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PostMoveItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *item,
++        IShellItem *folder, LPCWSTR name, HRESULT result, IShellItem *new_item)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PreCopyItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *item,
++        IShellItem *folder, LPCWSTR name)
++{
++    impl_from_copy_sink(iface)->pre_copy++;
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PostCopyItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *item,
++        IShellItem *folder, LPCWSTR name, HRESULT result, IShellItem *new_item)
++{
++    struct copy_sink *sink = impl_from_copy_sink(iface);
++
++    sink->post_copy++;
++    if (FAILED(result)) sink->failed_copy++;
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PreDeleteItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *item)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PostDeleteItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *item,
++        HRESULT result, IShellItem *new_item)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PreNewItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *folder,
++        LPCWSTR name)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PostNewItem(IFileOperationProgressSink *iface, DWORD flags, IShellItem *folder,
++        LPCWSTR name, LPCWSTR template, DWORD attrs, HRESULT result, IShellItem *new_item)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_UpdateProgress(IFileOperationProgressSink *iface, UINT total, UINT sofar)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_ResetTimer(IFileOperationProgressSink *iface)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_PauseTimer(IFileOperationProgressSink *iface)
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI copy_sink_ResumeTimer(IFileOperationProgressSink *iface)
++{
++    return S_OK;
++}
++
++static const IFileOperationProgressSinkVtbl copy_sink_vtbl =
++{
++    copy_sink_QueryInterface,
++    copy_sink_AddRef,
++    copy_sink_Release,
++    copy_sink_StartOperations,
++    copy_sink_FinishOperations,
++    copy_sink_PreRenameItem,
++    copy_sink_PostRenameItem,
++    copy_sink_PreMoveItem,
++    copy_sink_PostMoveItem,
++    copy_sink_PreCopyItem,
++    copy_sink_PostCopyItem,
++    copy_sink_PreDeleteItem,
++    copy_sink_PostDeleteItem,
++    copy_sink_PreNewItem,
++    copy_sink_PostNewItem,
++    copy_sink_UpdateProgress,
++    copy_sink_ResetTimer,
++    copy_sink_PauseTimer,
++    copy_sink_ResumeTimer,
++};
++
++/* Extracts an archive the way installers do it: bind to the archive as a shell
++ * folder, enumerate it, and copy its items with IFileOperation. */
++static void test_zip_shell_folder_copy(void)
++{
++    struct copy_sink sink = {{&copy_sink_vtbl}, 1};
++    WCHAR base[MAX_PATH], zip_path[MAX_PATH], out[MAX_PATH], path[MAX_PATH];
++    IShellItem *dest_item, *item;
++    LPITEMIDLIST zip_pidl, child;
++    IFileOperation *operation;
++    IShellFolder *folder, *sub;
++    unsigned int items = 0;
++    IEnumIDList *enumlist;
++    SFGAOF attrs;
++    DWORD cookie;
++    STRRET name;
++    HRESULT hr;
++    WCHAR *str;
++
++    GetTempPathW(MAX_PATH, path);
++    path_append(base, path, L"winetest_zipcopy");
++    delete_tree(base);
++    CreateDirectoryW(base, NULL);
++    path_append(zip_path, base, L"test.zip");
++    /* the destination does not exist yet */
++    path_append(out, base, L"out");
++
++    write_test_zip(zip_path, test_zip_entries, ARRAY_SIZE(test_zip_entries), FALSE);
++
++    hr = SHParseDisplayName(zip_path, NULL, &zip_pidl, 0, NULL);
++    ok(hr == S_OK, "SHParseDisplayName failed, hr %#lx.\n", hr);
++    hr = SHBindToObject(NULL, zip_pidl, NULL, &IID_IShellFolder, (void **)&folder);
++    if (hr != S_OK)
++    {
++        win_skip("Binding to ZIP archives is not supported, hr %#lx.\n", hr);
++        ILFree(zip_pidl);
++        delete_tree(base);
++        return;
++    }
++
++    /* sub folders, including ones only implied by the names of their entries */
++    hr = SHParseDisplayName(zip_path, NULL, &child, 0, NULL);
++    ok(hr == S_OK, "SHParseDisplayName failed, hr %#lx.\n", hr);
++    ILFree(child);
++    hr = IShellFolder_ParseDisplayName(folder, NULL, NULL, (WCHAR *)L"dir2\\sub", NULL, &child, NULL);
++    ok(hr == S_OK, "ParseDisplayName failed, hr %#lx.\n", hr);
++    if (hr == S_OK)
++    {
++        hr = IShellFolder_BindToObject(folder, child, NULL, &IID_IShellFolder, (void **)&sub);
++        ok(hr == S_OK, "BindToObject failed, hr %#lx.\n", hr);
++        if (hr == S_OK)
++        {
++            hr = IShellFolder_EnumObjects(sub, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, &enumlist);
++            ok(hr == S_OK, "EnumObjects failed, hr %#lx.\n", hr);
++            hr = IEnumIDList_Next(enumlist, 1, &child, NULL);
++            ok(hr == S_OK, "Next failed, hr %#lx.\n", hr);
++            hr = IShellFolder_GetDisplayNameOf(sub, child, SHGDN_INFOLDER, &name);
++            ok(hr == S_OK, "GetDisplayNameOf failed, hr %#lx.\n", hr);
++            StrRetToStrW(&name, child, &str);
++            ok(!wcscmp(str, L"file3.txt"), "got %s.\n", wine_dbgstr_w(str));
++            CoTaskMemFree(str);
++            ILFree(child);
++            IEnumIDList_Release(enumlist);
++            IShellFolder_Release(sub);
++        }
++    }
++    hr = IShellFolder_ParseDisplayName(folder, NULL, NULL, (WCHAR *)L"missing.txt", NULL, &child, NULL);
++    ok(FAILED(hr), "ParseDisplayName succeeded.\n");
++
++    hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOperation, (void **)&operation);
++    ok(hr == S_OK, "Failed to create IFileOperation, hr %#lx.\n", hr);
++    hr = IFileOperation_SetOperationFlags(operation, FOF_NO_UI);
++    ok(hr == S_OK, "SetOperationFlags failed, hr %#lx.\n", hr);
++    hr = IFileOperation_Advise(operation, &sink.IFileOperationProgressSink_iface, &cookie);
++    ok(hr == S_OK, "Advise failed, hr %#lx.\n", hr);
++
++    CreateDirectoryW(out, NULL);
++    hr = SHCreateItemFromParsingName(out, NULL, &IID_IShellItem, (void **)&dest_item);
++    ok(hr == S_OK, "SHCreateItemFromParsingName failed, hr %#lx.\n", hr);
++
++    hr = IShellFolder_EnumObjects(folder, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &enumlist);
++    ok(hr == S_OK, "EnumObjects failed, hr %#lx.\n", hr);
++    while (IEnumIDList_Next(enumlist, 1, &child, NULL) == S_OK)
++    {
++        attrs = SFGAO_FOLDER | SFGAO_STREAM;
++        hr = IShellFolder_GetAttributesOf(folder, 1, (LPCITEMIDLIST *)&child, &attrs);
++        ok(hr == S_OK, "GetAttributesOf failed, hr %#lx.\n", hr);
++        ok(attrs == SFGAO_FOLDER || attrs == SFGAO_STREAM, "got attributes %#lx.\n", attrs);
++
++        hr = SHCreateItemWithParent(NULL, folder, child, &IID_IShellItem, (void **)&item);
++        ok(hr == S_OK, "SHCreateItemWithParent failed, hr %#lx.\n", hr);
++        hr = IShellItem_GetDisplayName(item, SIGDN_DESKTOPABSOLUTEPARSING, &str);
++        ok(hr == S_OK, "GetDisplayName failed, hr %#lx.\n", hr);
++        ok(!wcsnicmp(str, zip_path, wcslen(zip_path)) && str[wcslen(zip_path)] == '\\',
++           "got %s.\n", wine_dbgstr_w(str));
++        CoTaskMemFree(str);
++
++        hr = IFileOperation_CopyItem(operation, item, dest_item, NULL, NULL);
++        ok(hr == S_OK, "CopyItem failed, hr %#lx.\n", hr);
++        IShellItem_Release(item);
++        ILFree(child);
++        items++;
++    }
++    IEnumIDList_Release(enumlist);
++    ok(items == 3, "got %u items.\n", items);
++
++    hr = IFileOperation_PerformOperations(operation);
++    ok(hr == S_OK, "PerformOperations failed, hr %#lx.\n", hr);
++    ok(sink.start == 1 && sink.finish == 1, "got start %u finish %u.\n", sink.start, sink.finish);
++    ok(sink.pre_copy == 3 && sink.post_copy == 3, "got pre %u post %u.\n", sink.pre_copy, sink.post_copy);
++    ok(!sink.failed_copy, "%u copies failed.\n", sink.failed_copy);
++
++    path_append(path, out, L"file1.txt");
++    check_file_contents(path, "Hello, world!\r\n");
++    path_append(path, out, L"dir\\file2.txt");
++    check_file_contents(path, FILE2_DATA);
++    path_append(path, out, L"dir2\\sub\\file3.txt");
++    check_file_contents(path, "third file");
++
++    IFileOperation_Unadvise(operation, cookie);
++    IFileOperation_Release(operation);
++    IShellItem_Release(dest_item);
++    IShellFolder_Release(folder);
++    ILFree(zip_pidl);
++    delete_tree(base);
++}
++
+ static void test_zip_path_traversal(void)
+ {
+     static const struct zip_test_entry entries[] =
+@@ -2252,6 +2531,7 @@ START_TEST(shelldispatch)
+     test_ShellExecute();
+     test_zip_extract();
+     test_zip_path_traversal();
++    test_zip_shell_folder_copy();
+     test_CopyHere_files();
+ 
+     CoUninitialize();
+diff --git a/dlls/shell32/zipfolder.c b/dlls/shell32/zipfolder.c
+index 9ec137a156..5cb26a2a0c 100644
+--- a/dlls/shell32/zipfolder.c
++++ b/dlls/shell32/zipfolder.c
+@@ -975,6 +975,13 @@ static BOOL has_zip_extension(const WCHAR *path)
+     return !wcsicmp(PathFindExtensionW(path), L".zip");
+ }
+ 
++BOOL zip_is_archive_path(const WCHAR *path)
++{
++    DWORD attr = GetFileAttributesW(path);
++
++    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) && has_zip_extension(path);
++}
++
+ BOOL zip_split_path(const WCHAR *path, WCHAR **zip_file, WCHAR **inner)
+ {
+     WCHAR *buf, *sep;
+diff --git a/dlls/shell32/zipfolder.h b/dlls/shell32/zipfolder.h
+index 1e2e31d864..75a6f0b02c 100644
+--- a/dlls/shell32/zipfolder.h
++++ b/dlls/shell32/zipfolder.h
+@@ -49,4 +49,11 @@ void zip_free_children(struct zip_child *children, UINT count);
+  * Honours FOF_NOCONFIRMATION and FOF_NOERRORUI. */
+ HRESULT zip_archive_extract(struct zip_archive *zip, const WCHAR *inner, const WCHAR *dest_dir, FILEOP_FLAGS flags);
+ 
++/* TRUE if 'path' names an existing file with a .zip extension. */
++BOOL zip_is_archive_path(const WCHAR *path);
++
++/* Creates the shell folder of the directory 'inner' ("" for the root) of the
++ * archive 'zip_file'; 'pidl' is the folder's absolute ID list. */
++HRESULT zip_shell_folder_create(const WCHAR *zip_file, const WCHAR *inner, LPCITEMIDLIST pidl, REFIID riid, void **out);
++
+ #endif /* __WINE_SHELL32_ZIPFOLDER_H */
+diff --git a/dlls/shell32/zipshellfolder.c b/dlls/shell32/zipshellfolder.c
+new file mode 100644
+index 0000000000..c5efbb8682
+--- /dev/null
++++ b/dlls/shell32/zipshellfolder.c
+@@ -0,0 +1,563 @@
++/*
++ * Shell folder for the contents of ZIP archives ("Compressed (zipped) Folders")
++ *
++ * Copyright 2026 the Wine project authors (see the file AUTHORS)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "ole2.h"
++#include "shlguid.h"
++#include "shlobj.h"
++#include "shlwapi.h"
++#include "pidl.h"
++#include "shell32_main.h"
++
++#include "zipfolder.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(shell);
++
++/* CLSID_CompressedFolder */
++static const CLSID clsid_compressed_folder =
++    {0xe88dcce0, 0xb7b3, 0x11d1, {0xa9, 0xf0, 0x00, 0xaa, 0x00, 0x60, 0xfa, 0x31}};
++
++struct zip_folder
++{
++    IShellFolder IShellFolder_iface;
++    IPersistFolder2 IPersistFolder2_iface;
++    LONG ref;
++    WCHAR *zip_file;   /* the archive, "C:\dir\archive.zip" */
++    WCHAR *inner;      /* this folder inside the archive, "" for the root */
++    LPITEMIDLIST pidl; /* absolute ID list of this folder */
++};
++
++static inline struct zip_folder *impl_from_IShellFolder(IShellFolder *iface)
++{
++    return CONTAINING_RECORD(iface, struct zip_folder, IShellFolder_iface);
++}
++
++static inline struct zip_folder *impl_from_IPersistFolder2(IPersistFolder2 *iface)
++{
++    return CONTAINING_RECORD(iface, struct zip_folder, IPersistFolder2_iface);
++}
++
++/* Joins "a" and "b" with a backslash; either may be empty. */
++static WCHAR *join_path(const WCHAR *a, const WCHAR *b)
++{
++    size_t la = wcslen(a), lb = wcslen(b);
++    WCHAR *ret;
++
++    if (!(ret = malloc((la + lb + 2) * sizeof(WCHAR)))) return NULL;
++    memcpy(ret, a, la * sizeof(WCHAR));
++    if (la && lb && a[la - 1] != '\\') ret[la++] = '\\';
++    memcpy(ret + la, b, (lb + 1) * sizeof(WCHAR));
++    return ret;
++}
++
++/* The names of all the items of 'pidl', joined with backslashes. */
++static WCHAR *pidl_to_relative_path(LPCITEMIDLIST pidl)
++{
++    WCHAR name[MAX_PATH], *path, *tmp;
++
++    if (!(path = wcsdup(L""))) return NULL;
++    for (; pidl && !_ILIsEmpty(pidl); pidl = ILGetNext(pidl))
++    {
++        if (!_ILSimpleGetTextW(pidl, name, ARRAY_SIZE(name)) || !*name)
++        {
++            free(path);
++            return NULL;
++        }
++        tmp = join_path(path, name);
++        free(path);
++        if (!(path = tmp)) return NULL;
++    }
++    return path;
++}
++
++static LPITEMIDLIST create_child_pidl(const WCHAR *name, BOOL is_dir)
++{
++    WIN32_FIND_DATAW data;
++
++    if (wcslen(name) >= ARRAY_SIZE(data.cFileName)) return NULL;
++    memset(&data, 0, sizeof(data));
++    wcscpy(data.cFileName, name);
++    data.dwFileAttributes = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
++    return _ILCreateFromFindDataW(&data);
++}
++
++static HRESULT WINAPI zip_folder_QueryInterface(IShellFolder *iface, REFIID riid, void **out)
++{
++    struct zip_folder *folder = impl_from_IShellFolder(iface);
++
++    TRACE("(%p, %s, %p)\n", iface, debugstr_guid(riid), out);
++
++    if (!out) return E_POINTER;
++
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IShellFolder))
++        *out = &folder->IShellFolder_iface;
++    else if (IsEqualIID(riid, &IID_IPersist) || IsEqualIID(riid, &IID_IPersistFolder) ||
++             IsEqualIID(riid, &IID_IPersistFolder2))
++        *out = &folder->IPersistFolder2_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef((IUnknown *)*out);
++    return S_OK;
++}
++
++static ULONG WINAPI zip_folder_AddRef(IShellFolder *iface)
++{
++    struct zip_folder *folder = impl_from_IShellFolder(iface);
++    return InterlockedIncrement(&folder->ref);
++}
++
++static ULONG WINAPI zip_folder_Release(IShellFolder *iface)
++{
++    struct zip_folder *folder = impl_from_IShellFolder(iface);
++    ULONG ref = InterlockedDecrement(&folder->ref);
++
++    if (!ref)
++    {
++        free(folder->zip_file);
++        free(folder->inner);
++        ILFree(folder->pidl);
++        free(folder);
++    }
++    return ref;
++}
++
++/* Looks 'rel' up below this folder; returns the path inside the archive. */
++static HRESULT lookup_relative(struct zip_folder *folder, const WCHAR *rel, BOOL *is_dir, WCHAR **inner)
++{
++    struct zip_archive *zip;
++    HRESULT hr;
++
++    if (!(*inner = join_path(folder->inner, rel))) return E_OUTOFMEMORY;
++    if (FAILED(hr = zip_archive_open(folder->zip_file, &zip)))
++    {
++        free(*inner);
++        *inner = NULL;
++        return hr;
++    }
++    hr = zip_archive_lookup(zip, *inner, is_dir);
++    zip_archive_close(zip);
++    if (FAILED(hr))
++    {
++        free(*inner);
++        *inner = NULL;
++    }
++    return hr;
++}
++
++static HRESULT WINAPI zip_folder_ParseDisplayName(IShellFolder *iface, HWND hwnd, IBindCtx *ctx,
++        LPOLESTR name, ULONG *eaten, LPITEMIDLIST *ret, ULONG *attrs)
++{
++    struct zip_folder *folder = impl_from_IShellFolder(iface);
++    WCHAR *buf, *component, *next, *rel = NULL, *tmp, *inner;
++    LPITEMIDLIST pidl = NULL, child, combined;
++    HRESULT hr = S_OK;
++    BOOL is_dir = TRUE;
++
++    TRACE("(%p, %p, %p, %s, %p, %p, %p)\n", iface, hwnd, ctx, debugstr_w(name), eaten, ret, attrs);
++
++    if (!ret) return E_INVALIDARG;
++    *ret = NULL;
++    if (!name || !*name) return E_INVALIDARG;
++    if (!(buf = wcsdup(name)) || !(rel = wcsdup(L"")))
++    {
++        free(buf);
++        return E_OUTOFMEMORY;
++    }
++    for (next = buf; *next; next++) if (*next == '/') *next = '\\';
++
++    for (component = buf; component; component = next)
++    {
++        if ((next = wcschr(component, '\\'))) *next++ = 0;
++        if (!*component) continue;
++        if (!is_dir || !wcscmp(component, L".") || !wcscmp(component, L".."))
++        {
++            hr = HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
++            break;
++        }
++        if (!(tmp = join_path(rel, component)))
++        {
++            hr = E_OUTOFMEMORY;
++            break;
++        }
++        free(rel);
++        rel = tmp;
++        if (FAILED(hr = lookup_relative(folder, rel, &is_dir, &inner))) break;
++        free(inner);
++        if (!(child = create_child_pidl(component, is_dir)))
++        {
++            hr = E_OUTOFMEMORY;
++            break;
++        }
++        if (pidl)
++        {
++            combined = ILCombine(pidl, child);
++            ILFree(pidl);
++            ILFree(child);
++            if (!(pidl = combined))
++            {
++                hr = E_OUTOFMEMORY;
++                break;
++            }
++        }
++        else pidl = child;
++    }
++    free(buf);
++    free(rel);
++
++    if (SUCCEEDED(hr) && !pidl) hr = E_INVALIDARG;
++    if (FAILED(hr))
++    {
++        ILFree(pidl);
++        return hr;
++    }
++    if (eaten) *eaten = wcslen(name);
++    if (attrs && *attrs)
++        IShellFolder_GetAttributesOf(iface, 1, (LPCITEMIDLIST *)&pidl, attrs);
++    *ret = pidl;
++    return S_OK;
++}
++
++static HRESULT WINAPI zip_folder_EnumObjects(IShellFolder *iface, HWND hwnd, SHCONTF flags, IEnumIDList **ret)
++{
++    struct zip_folder *folder = impl_from_IShellFolder(iface);
++    struct zip_child *children;
++    struct zip_archive *zip;
++    IEnumIDListImpl *list;
++    LPITEMIDLIST pidl;
++    UINT i, count;
++    HRESULT hr;
++
++    TRACE("(%p, %p, %#lx, %p)\n", iface, hwnd, flags, ret);
++
++    if (!ret) return E_INVALIDARG;
++    *ret = NULL;
++
++    if (FAILED(hr = zip_archive_open(folder->zip_file, &zip))) return hr;
++    hr = zip_archive_list(zip, folder->inner, &children, &count);
++    zip_archive_close(zip);
++    if (FAILED(hr)) return hr;
++
++    if (!(list = IEnumIDList_Constructor()))
++    {
++        zip_free_children(children, count);
++        return E_OUTOFMEMORY;
++    }
++    for (i = 0; i < count; i++)
++    {
++        if (children[i].is_dir ? !(flags & SHCONTF_FOLDERS) : !(flags & SHCONTF_NONFOLDERS)) continue;
++        if (!(pidl = create_child_pidl(children[i].name, children[i].is_dir)) || !AddToEnumList(list, pidl))
++        {
++            ILFree(pidl);
++            hr = E_OUTOFMEMORY;
++            break;
++        }
++    }
++    zip_free_children(children, count);
++    if (FAILED(hr))
++    {
++        IEnumIDList_Release(&list->IEnumIDList_iface);
++        return hr;
++    }
++    *ret = &list->IEnumIDList_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI zip_folder_BindToObject(IShellFolder *iface, LPCITEMIDLIST pidl, IBindCtx *ctx,
++        REFIID riid, void **out)
++{
++    struct zip_folder *folder = impl_from_IShellFolder(iface);
++    WCHAR *rel, *inner;
++    LPITEMIDLIST abs;
++    BOOL is_dir;
++    HRESULT hr;
++
++    TRACE("(%p, %p, %p, %s, %p)\n", iface, pidl, ctx, debugstr_guid(riid), out);
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!pidl || _ILIsEmpty(pidl)) return E_INVALIDARG;
++
++    if (!(rel = pidl_to_relative_path(pidl))) return E_INVALIDARG;
++    hr = lookup_relative(folder, rel, &is_dir, &inner);
++    free(rel);
++    if (FAILED(hr)) return hr;
++    if (!is_dir)
++    {
++        FIXME("binding to %s, a file of the archive, is not supported\n", debugstr_w(inner));
++        free(inner);
++        return E_NOTIMPL;
++    }
++
++    if ((abs = ILCombine(folder->pidl, pidl)))
++        hr = zip_shell_folder_create(folder->zip_file, inner, abs, riid, out);
++    else
++        hr = E_OUTOFMEMORY;
++    ILFree(abs);
++    free(inner);
++    return hr;
++}
++
++static HRESULT WINAPI zip_folder_BindToStorage(IShellFolder *iface, LPCITEMIDLIST pidl, IBindCtx *ctx,
++        REFIID riid, void **out)
++{
++    FIXME("(%p, %p, %p, %s, %p): stub\n", iface, pidl, ctx, debugstr_guid(riid), out);
++    if (out) *out = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI zip_folder_CompareIDs(IShellFolder *iface, LPARAM param, LPCITEMIDLIST pidl1,
++        LPCITEMIDLIST pidl2)
++{
++    WCHAR name1[MAX_PATH], name2[MAX_PATH];
++    BOOL dir1, dir2;
++    int res;
++
++    TRACE("(%p, %#Ix, %p, %p)\n", iface, param, pidl1, pidl2);
++
++    for (;;)
++    {
++        if (_ILIsEmpty(pidl1) || _ILIsEmpty(pidl2))
++        {
++            res = _ILIsEmpty(pidl1) ? (_ILIsEmpty(pidl2) ? 0 : -1) : 1;
++            break;
++        }
++        dir1 = _ILIsFolder(pidl1);
++        dir2 = _ILIsFolder(pidl2);
++        if (dir1 != dir2)
++        {
++            res = dir1 ? -1 : 1;
++            break;
++        }
++        if (!_ILSimpleGetTextW(pidl1, name1, ARRAY_SIZE(name1)) ||
++            !_ILSimpleGetTextW(pidl2, name2, ARRAY_SIZE(name2)))
++            return E_INVALIDARG;
++        if ((res = lstrcmpiW(name1, name2))) break;
++        pidl1 = ILGetNext(pidl1);
++        pidl2 = ILGetNext(pidl2);
++    }
++    return MAKE_HRESULT(SEVERITY_SUCCESS, 0, (USHORT)(res < 0 ? -1 : res > 0 ? 1 : 0));
++}
++
++static HRESULT WINAPI zip_folder_CreateViewObject(IShellFolder *iface, HWND hwnd, REFIID riid, void **out)
++{
++    FIXME("(%p, %p, %s, %p): stub\n", iface, hwnd, debugstr_guid(riid), out);
++    if (out) *out = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI zip_folder_GetAttributesOf(IShellFolder *iface, UINT count, LPCITEMIDLIST *pidls,
++        SFGAOF *attrs)
++{
++    SFGAOF mask;
++    UINT i;
++
++    TRACE("(%p, %u, %p, %p)\n", iface, count, pidls, attrs);
++
++    if (!attrs) return E_INVALIDARG;
++    if (!count)
++    {
++        *attrs &= SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_STORAGE | SFGAO_CANCOPY | SFGAO_STREAM;
++        return S_OK;
++    }
++    if (!pidls) return E_INVALIDARG;
++
++    mask = *attrs;
++    for (i = 0; i < count; i++)
++    {
++        if (!pidls[i]) return E_INVALIDARG;
++        if (_ILIsFolder(pidls[i]))
++            *attrs &= mask & (SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_STORAGE | SFGAO_CANCOPY | SFGAO_BROWSABLE);
++        else
++            *attrs &= mask & (SFGAO_STREAM | SFGAO_CANCOPY);
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI zip_folder_GetUIObjectOf(IShellFolder *iface, HWND hwnd, UINT count, LPCITEMIDLIST *pidls,
++        REFIID riid, UINT *reserved, void **out)
++{
++    FIXME("(%p, %p, %u, %p, %s, %p, %p): stub\n", iface, hwnd, count, pidls, debugstr_guid(riid), reserved, out);
++    if (out) *out = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI zip_folder_GetDisplayNameOf(IShellFolder *iface, LPCITEMIDLIST pidl, SHGDNF flags,
++        STRRET *str)
++{
++    struct zip_folder *folder = impl_from_IShellFolder(iface);
++    WCHAR *rel, *name, *tmp;
++    HRESULT hr;
++
++    TRACE("(%p, %p, %#lx, %p)\n", iface, pidl, flags, str);
++
++    if (!pidl || !str) return E_INVALIDARG;
++    if (!(rel = pidl_to_relative_path(pidl))) return E_INVALIDARG;
++
++    if ((flags & SHGDN_FORPARSING) && !(flags & SHGDN_INFOLDER))
++    {
++        /* "C:\dir\archive.zip\folder\item" */
++        tmp = join_path(folder->zip_file, folder->inner);
++        name = tmp ? join_path(tmp, rel) : NULL;
++        free(tmp);
++        free(rel);
++    }
++    else name = rel;
++    if (!name) return E_OUTOFMEMORY;
++
++    str->uType = STRRET_WSTR;
++    hr = SHStrDupW(name, &str->pOleStr);
++    free(name);
++    return hr;
++}
++
++static HRESULT WINAPI zip_folder_SetNameOf(IShellFolder *iface, HWND hwnd, LPCITEMIDLIST pidl, LPCOLESTR name,
++        SHGDNF flags, LPITEMIDLIST *out)
++{
++    FIXME("(%p, %p, %p, %s, %#lx, %p): stub\n", iface, hwnd, pidl, debugstr_w(name), flags, out);
++    if (out) *out = NULL;
++    return E_NOTIMPL;
++}
++
++static const IShellFolderVtbl zip_folder_vtbl =
++{
++    zip_folder_QueryInterface,
++    zip_folder_AddRef,
++    zip_folder_Release,
++    zip_folder_ParseDisplayName,
++    zip_folder_EnumObjects,
++    zip_folder_BindToObject,
++    zip_folder_BindToStorage,
++    zip_folder_CompareIDs,
++    zip_folder_CreateViewObject,
++    zip_folder_GetAttributesOf,
++    zip_folder_GetUIObjectOf,
++    zip_folder_GetDisplayNameOf,
++    zip_folder_SetNameOf,
++};
++
++static HRESULT WINAPI zip_persist_QueryInterface(IPersistFolder2 *iface, REFIID riid, void **out)
++{
++    struct zip_folder *folder = impl_from_IPersistFolder2(iface);
++    return IShellFolder_QueryInterface(&folder->IShellFolder_iface, riid, out);
++}
++
++static ULONG WINAPI zip_persist_AddRef(IPersistFolder2 *iface)
++{
++    struct zip_folder *folder = impl_from_IPersistFolder2(iface);
++    return IShellFolder_AddRef(&folder->IShellFolder_iface);
++}
++
++static ULONG WINAPI zip_persist_Release(IPersistFolder2 *iface)
++{
++    struct zip_folder *folder = impl_from_IPersistFolder2(iface);
++    return IShellFolder_Release(&folder->IShellFolder_iface);
++}
++
++static HRESULT WINAPI zip_persist_GetClassID(IPersistFolder2 *iface, CLSID *clsid)
++{
++    TRACE("(%p, %p)\n", iface, clsid);
++
++    if (!clsid) return E_POINTER;
++    *clsid = clsid_compressed_folder;
++    return S_OK;
++}
++
++static HRESULT WINAPI zip_persist_Initialize(IPersistFolder2 *iface, LPCITEMIDLIST pidl)
++{
++    struct zip_folder *folder = impl_from_IPersistFolder2(iface);
++    LPITEMIDLIST copy;
++
++    TRACE("(%p, %p)\n", iface, pidl);
++
++    if (!pidl) return E_INVALIDARG;
++    if (!(copy = ILClone(pidl))) return E_OUTOFMEMORY;
++    ILFree(folder->pidl);
++    folder->pidl = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI zip_persist_GetCurFolder(IPersistFolder2 *iface, LPITEMIDLIST *pidl)
++{
++    struct zip_folder *folder = impl_from_IPersistFolder2(iface);
++
++    TRACE("(%p, %p)\n", iface, pidl);
++
++    if (!pidl) return E_POINTER;
++    return (*pidl = ILClone(folder->pidl)) ? S_OK : E_OUTOFMEMORY;
++}
++
++static const IPersistFolder2Vtbl zip_persist_vtbl =
++{
++    zip_persist_QueryInterface,
++    zip_persist_AddRef,
++    zip_persist_Release,
++    zip_persist_GetClassID,
++    zip_persist_Initialize,
++    zip_persist_GetCurFolder,
++};
++
++HRESULT zip_shell_folder_create(const WCHAR *zip_file, const WCHAR *inner, LPCITEMIDLIST pidl, REFIID riid, void **out)
++{
++    struct zip_folder *folder;
++    struct zip_archive *zip;
++    BOOL is_dir;
++    HRESULT hr;
++
++    TRACE("%s %s %p %s %p\n", debugstr_w(zip_file), debugstr_w(inner), pidl, debugstr_guid(riid), out);
++
++    *out = NULL;
++    if (!zip_is_archive_path(zip_file)) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
++
++    /* only bind to readable archives, and to their directories */
++    if (FAILED(hr = zip_archive_open(zip_file, &zip))) return hr;
++    hr = zip_archive_lookup(zip, inner, &is_dir);
++    zip_archive_close(zip);
++    if (FAILED(hr)) return hr;
++    if (!is_dir) return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
++
++    if (!(folder = calloc(1, sizeof(*folder)))) return E_OUTOFMEMORY;
++    folder->IShellFolder_iface.lpVtbl = &zip_folder_vtbl;
++    folder->IPersistFolder2_iface.lpVtbl = &zip_persist_vtbl;
++    folder->ref = 1;
++    folder->zip_file = wcsdup(zip_file);
++    folder->inner = wcsdup(inner);
++    folder->pidl = ILClone(pidl);
++    if (!folder->zip_file || !folder->inner || !folder->pidl)
++    {
++        IShellFolder_Release(&folder->IShellFolder_iface);
++        return E_OUTOFMEMORY;
++    }
++
++    hr = IShellFolder_QueryInterface(&folder->IShellFolder_iface, riid, out);
++    IShellFolder_Release(&folder->IShellFolder_iface);
++    return hr;
++}
+diff --git a/include/shobjidl.idl b/include/shobjidl.idl
+index e62ef6f003..a923fab28a 100644
+--- a/include/shobjidl.idl
++++ b/include/shobjidl.idl
+@@ -664,6 +664,7 @@ cpp_quote("DEFINE_ENUM_FLAG_OPERATORS(DATAOBJ_GET_ITEM_FLAGS)")
+ cpp_quote("WINSHELLAPI HRESULT WINAPI SHGetNameFromIDList(PCIDLIST_ABSOLUTE pidl, SIGDN sigdnName, PWSTR *ppszName);")
+ cpp_quote("WINSHELLAPI HRESULT WINAPI SHCreateItemFromParsingName(PCWSTR pszPath, IBindCtx *pbc, REFIID riid, void **ppv);")
+ cpp_quote("WINSHELLAPI HRESULT WINAPI SHCreateItemFromIDList(PCIDLIST_ABSOLUTE pidl, REFIID riid, void **ppv);")
++cpp_quote("WINSHELLAPI HRESULT WINAPI SHCreateItemWithParent(PCIDLIST_ABSOLUTE pidlParent, IShellFolder *psfParent, PCUITEMID_CHILD pidl, REFIID riid, void **ppvItem);")
+ cpp_quote("WINSHELLAPI HRESULT WINAPI SHCreateItemFromRelativeName(IShellItem *parent, PCWSTR name, IBindCtx *pbc, REFIID riid, void **ppv);")
+ cpp_quote("WINSHELLAPI HRESULT WINAPI SHGetItemFromDataObject(IDataObject *pdtobj, DATAOBJ_GET_ITEM_FLAGS dwFlags, REFIID riid, void **ppv);")
+ cpp_quote("WINSHELLAPI HRESULT WINAPI SHGetIDListFromObject(IUnknown *punk, PIDLIST_ABSOLUTE *ppidl);")
+-- 
+2.56.1
+

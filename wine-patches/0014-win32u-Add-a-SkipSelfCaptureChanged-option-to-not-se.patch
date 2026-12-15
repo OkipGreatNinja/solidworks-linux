@@ -1,0 +1,84 @@
+From 96a0508a003f5b38af5e6504e1ab7237cd7a87c7 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:14:54 +0100
+Subject: [PATCH 14/36] win32u: Add a SkipSelfCaptureChanged option to not send
+ WM_CAPTURECHANGED to the capture window.
+
+This is an application compatibility option, not Windows behaviour.
+Windows does send WM_CAPTURECHANGED when SetCapture() is called for the
+window that already holds the capture: user32 test_DoubleSetCapture
+expects it and passes on Windows. Wine does the same by default, and
+keeps doing so.
+
+SOLIDWORKS (Wine bugs 27403, 58668 and 59478) subclasses its
+PropertyManager buttons (green check / OK, type selectors). Under Wine
+the subclass gets a WM_CAPTURECHANGED naming its own window between
+button-down and button-up, drops the press, BN_CLICKED is never sent and
+the buttons do nothing. Why Windows does not end up in the same state
+was not established, so this stays an opt-in workaround.
+
+With HKCU\Software\Wine\AppDefaults\sldworks.exe\X11 Driver
+"SkipSelfCaptureChanged"="Y", set_capture_window() skips the message when
+the previous capture window is the new one. This is the same change as
+Denis Bonnenfant's patch from bug 27403, limited to the applications
+configured for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a59e2c187d506f9a631ca99dfd0f22506eb87edb)
+---
+ dlls/win32u/input.c          | 6 +++++-
+ dlls/win32u/sysparams.c      | 4 ++++
+ dlls/win32u/win32u_private.h | 1 +
+ 3 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index d298ee0..96e4d88 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -419,6 +419,7 @@ struct pointer
+ 
+ BOOL grab_pointer = TRUE;
+ BOOL grab_fullscreen = FALSE;
++BOOL skip_self_capture_changed = FALSE;
+ 
+ static void kbd_tables_init_vsc2vk( const KBDTABLES *tables, USHORT vsc2vk[0x300] )
+ {
+@@ -2011,7 +2012,10 @@ BOOL set_capture_window( HWND hwnd, UINT gui_flags, HWND *prev_ret )
+         if (hwnd)
+             NtUserNotifyWinEvent( EVENT_SYSTEM_CAPTURESTART, hwnd, OBJID_WINDOW, 0 );
+ 
+-        if (previous)
++        /* Windows sends WM_CAPTURECHANGED even when the capture is set again to the window
++         * that already has it (see test_DoubleSetCapture in user32 tests). Some applications
++         * break on that under Wine, the SkipSelfCaptureChanged option suppresses it. */
++        if (previous && !(skip_self_capture_changed && previous == hwnd))
+             send_message( previous, WM_CAPTURECHANGED, 0, (LPARAM)hwnd );
+ 
+         if (prev_ret) *prev_ret = previous;
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index a79d7ad..5e57e54 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -6115,6 +6115,10 @@ void sysparams_init(void)
+         use_egl = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
+         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
++    /* compatibility hack, not Windows behaviour: don't send WM_CAPTURECHANGED to a window
++     * that keeps the capture (needed by SOLIDWORKS PropertyManager buttons) */
++    if (!get_config_key( hkey, appkey, "SkipSelfCaptureChanged", buffer, sizeof(buffer) ))
++        skip_self_capture_changed = IS_OPTION_TRUE( buffer[0] );
+ 
+ #undef IS_OPTION_TRUE
+ 
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index d2ddf12..57e4b42 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -94,6 +94,7 @@ extern void unregister_imm_window( HWND hwnd );
+ /* input.c */
+ extern BOOL grab_pointer;
+ extern BOOL grab_fullscreen;
++extern BOOL skip_self_capture_changed;
+ extern BOOL is_mouse_in_pointer_enabled( HWND hwnd );
+ extern HWND get_active_window(void);
+ extern HWND get_capture(void);

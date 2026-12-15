@@ -1,0 +1,21 @@
+solidworks-linux
+
+This project builds on the research and fixes of
+  https://github.com/ezeren76neptune/solidworks-wine
+which is licensed under the GNU Lesser General Public License v2.1.
+
+Taken from it, unchanged:
+  data/cafs-R2026x-HF5.9.tsv
+  data/cafs-R2027x-HF0.6.tsv   (from its pull request #1)
+  data/solidworks-addlocal.txt
+  data/feature-fix.sql
+
+The patches in wine-patches/ are original source-level reimplementations of
+fixes that project applied as binary patches to compiled Wine. They are
+patches to Wine and, like Wine, are licensed under the LGPL-2.1-or-later.
+The rest of this project (swl, tools/, docs/) is licensed under the
+LGPL-2.1-or-later as well; the licence text is in LICENSE.
+
+SOLIDWORKS, 3DEXPERIENCE and related names are trademarks of Dassault Systemes.
+This project is not affiliated with or supported by Dassault Systemes. It does
+not modify, bypass or alter any licensing: you sign in with your own account.

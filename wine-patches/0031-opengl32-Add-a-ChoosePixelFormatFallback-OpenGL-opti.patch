@@ -1,0 +1,186 @@
+From 0b2a79388a66e9dfe94abff98585bdb8f8bd1fb7 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:23:13 +0100
+Subject: [PATCH 31/36] opengl32: Add a ChoosePixelFormatFallback OpenGL
+ option.
+
+On an NVIDIA GPU, SOLIDWORKS asks wglChoosePixelFormatARB for its 3D
+view's pixel format with WGL_ACCUM_BITS_ARB 32 (8 bits per channel) and
+WGL_SWAP_METHOD_ARB = WGL_SWAP_COPY_ARB. Windows drivers offer such
+formats, but NVIDIA's GLX has no window config with depth 24, stencil 8
+and an accumulation buffer. No format matched, SOLIDWORKS never created
+the view's context and the view stayed black.
+
+With HKCU\Software\Wine\OpenGL or
+HKCU\Software\Wine\AppDefaults\<app.exe>\OpenGL "ChoosePixelFormatFallback"
+set to "Y", a request that matches no format is retried once without the
+WGL_ACCUM_*_BITS_ARB and WGL_SWAP_METHOD_ARB attributes. A request that
+already matches formats is unchanged. The option is off by default: the
+caller may get a format without the accumulation buffer it asked for.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ae9bf092aae93bb502f062e94cb064beda6f882f)
+---
+ dlls/opengl32/wgl.c | 129 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 123 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/opengl32/wgl.c b/dlls/opengl32/wgl.c
+index 63aa6d3..4114201 100644
+--- a/dlls/opengl32/wgl.c
++++ b/dlls/opengl32/wgl.c
+@@ -71,6 +71,59 @@ static const struct extension_entry all_extensions[] = { ALL_EGL_EXTS ALL_GL_EXT
+ static const UINT MAX_EXTENSION_STR = 1 ALL_GL_EXTS ALL_WGL_EXTS;
+ #undef USE_GL_EXT
+ 
++/* read a string option from HKCU\Software\Wine\AppDefaults\<app.exe>\OpenGL or HKCU\Software\Wine\OpenGL,
++ * the same keys win32u reads its OpenGL options from */
++static BOOL get_opengl_option( const WCHAR *name, WCHAR *buffer, DWORD size )
++{
++    WCHAR path[MAX_PATH], subkey[MAX_PATH + 32], *appname, *p;
++    DWORD type, len;
++    HKEY key;
++
++    if (GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) ) && GetLastError() != ERROR_INSUFFICIENT_BUFFER)
++    {
++        appname = path;
++        if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
++        if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
++        swprintf( subkey, ARRAY_SIZE(subkey), L"Software\\Wine\\AppDefaults\\%s\\OpenGL", appname );
++
++        /* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe\OpenGL */
++        if (!RegOpenKeyExW( HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &key ))
++        {
++            len = size;
++            if (!RegQueryValueExW( key, name, NULL, &type, (BYTE *)buffer, &len ) && type == REG_SZ && len)
++            {
++                buffer[size / sizeof(WCHAR) - 1] = 0;
++                RegCloseKey( key );
++                return TRUE;
++            }
++            RegCloseKey( key );
++        }
++    }
++
++    /* @@ Wine registry key: HKCU\Software\Wine\OpenGL */
++    if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\OpenGL", 0, KEY_QUERY_VALUE, &key ))
++    {
++        len = size;
++        if (!RegQueryValueExW( key, name, NULL, &type, (BYTE *)buffer, &len ) && type == REG_SZ && len)
++        {
++            buffer[size / sizeof(WCHAR) - 1] = 0;
++            RegCloseKey( key );
++            return TRUE;
++        }
++        RegCloseKey( key );
++    }
++
++    return FALSE;
++}
++
++static BOOL get_opengl_bool_option( const WCHAR *name )
++{
++    WCHAR buffer[16];
++
++    if (!get_opengl_option( name, buffer, sizeof(buffer) )) return FALSE;
++    return buffer[0] == 'y' || buffer[0] == 'Y' || buffer[0] == 't' || buffer[0] == 'T' || buffer[0] == '1';
++}
++
+ static int extension_entry_cmp( const void *a, const void *b )
+ {
+     const struct extension_entry *entry_a = a, *entry_b = b;
+@@ -2080,6 +2133,60 @@ static const char *debugstr_pixel_format( const struct wgl_pixel_format *fmt )
+                              fmt->samples, fmt->framebuffer_srgb_capable );
+ }
+ 
++static void init_format_array( const struct wgl_pixel_format **array, struct wgl_pixel_format *formats,
++                               UINT num_formats, DWORD is_memdc )
++{
++    UINT i;
++
++    for (i = 0; i < num_formats; ++i)
++    {
++        struct wgl_pixel_format *format = formats + i;
++        if (is_memdc && format->pfd.cColorBits == 16 && format->pfd.cAlphaBits != 1) array[i] = NULL;
++        else array[i] = &formats[i];
++    }
++}
++
++static UINT format_array_count( const struct wgl_pixel_format **array, UINT num_formats )
++{
++    UINT i, count = 0;
++    for (i = 0; i < num_formats; ++i) if (array[i]) count++;
++    return count;
++}
++
++/* attributes that wglChoosePixelFormatARB drops when nothing matches, with ChoosePixelFormatFallback */
++static BOOL is_fallback_attrib( int attrib )
++{
++    switch (attrib)
++    {
++    case WGL_ACCUM_BITS_ARB:
++    case WGL_ACCUM_RED_BITS_ARB:
++    case WGL_ACCUM_GREEN_BITS_ARB:
++    case WGL_ACCUM_BLUE_BITS_ARB:
++    case WGL_ACCUM_ALPHA_BITS_ARB:
++    case WGL_SWAP_METHOD_ARB:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++static BOOL ctx_has_fallback_attribs( const struct compare_formats_ctx *ctx )
++{
++    UINT i;
++    for (i = 0; i < ctx->num_attribs; ++i) if (is_fallback_attrib( ctx->attribs[2 * i] )) return TRUE;
++    return FALSE;
++}
++
++static BOOL use_choose_pixel_format_fallback(void)
++{
++    static LONG enabled = -1;
++
++    /* @@ Wine registry key: HKCU\Software\Wine\OpenGL "ChoosePixelFormatFallback" (also per application) */
++    if (ReadNoFence( &enabled ) < 0)
++        InterlockedExchange( &enabled, get_opengl_bool_option( L"ChoosePixelFormatFallback" ) );
++    return ReadNoFence( &enabled );
++}
++
+ /***********************************************************************
+  *		wglChoosePixelFormatARB (OPENGL32.@)
+  */
+@@ -2116,18 +2223,28 @@ BOOL WINAPI wglChoosePixelFormatARB( HDC hdc, const int *attribs_int, const FLOA
+     /* Initialize the format_array with (pointers to) all wgl formats */
+     format_array = malloc( num_wgl_formats * sizeof(*format_array) );
+     if (!format_array) return FALSE;
+-    for (i = 0; i < num_wgl_formats; ++i)
+-    {
+-        struct wgl_pixel_format *format = wgl_formats + i;
+-        if (is_memdc && format->pfd.cColorBits == 16 && format->pfd.cAlphaBits != 1) format_array[i] = NULL;
+-        else format_array[i] = &wgl_formats[i];
+-    }
++    init_format_array( format_array, wgl_formats, num_wgl_formats, is_memdc );
+ 
+     /* Remove formats that are not acceptable */
+     for (i = 0; i < ctx.num_attribs; ++i)
+         filter_format_array( format_array, num_wgl_formats, ctx.attribs[2 * i],
+                              ctx.attribs[2 * i + 1] );
+ 
++    if (!format_array_count( format_array, num_wgl_formats ) && ctx_has_fallback_attribs( &ctx ) &&
++        use_choose_pixel_format_fallback())
++    {
++        /* The host may have no format with an accumulation buffer, or with the requested swap
++         * method, where a Windows driver would have one. Retry without those attributes. */
++        WARN( "No matching pixel format, retrying without accumulation buffer and swap method\n" );
++        init_format_array( format_array, wgl_formats, num_wgl_formats, is_memdc );
++        for (i = 0; i < ctx.num_attribs; ++i)
++        {
++            if (is_fallback_attrib( ctx.attribs[2 * i] )) continue;
++            filter_format_array( format_array, num_wgl_formats, ctx.attribs[2 * i],
++                                 ctx.attribs[2 * i + 1] );
++        }
++    }
++
+     /* Some attributes we always want to sort by (values don't matter for sorting) */
+     compare_formats_ctx_set_attrib( &ctx, WGL_ACCELERATION_ARB, 0 );
+     compare_formats_ctx_set_attrib( &ctx, WGL_COLOR_BITS_ARB, 0 );

@@ -1,0 +1,87 @@
+From 324344f228100c0e1bc4fa65e0e7f4c3451c6c2e Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:10:29 +0100
+Subject: [PATCH 06/36] user32: Wait in OpenClipboard while Wine's clipboard
+ manager holds the clipboard.
+
+On Windows only applications open the clipboard, so a program that has
+just closed it can always open it again. In Wine the clipboard manager
+thread in explorer.exe (__wine_clipboard_manager, used by the X11,
+Wayland and macOS drivers to sync with the host desktop) opens the
+clipboard after every change to export it, and whenever a host
+application asks for data. A program that sets the clipboard twice in
+a row can then find it busy for a moment.
+
+SOLIDWORKS hits this when placing a component from the Insert Component
+"Open documents" list: MFC's COleDataSource::SetClipboard calls
+OleSetClipboard, which doesn't retry, so it failed with
+CLIPBRD_E_CANT_OPEN and SOLIDWORKS showed an empty error box.
+
+When OpenClipboard fails and the clipboard is held by the manager
+window, wait for it for up to 2 seconds, processing sent messages so
+that a WM_RENDERFORMAT request from the manager doesn't deadlock. Any
+other owner still makes OpenClipboard fail immediately, as on Windows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit c8d8ebea5aeb973c16526c92c18a8629eb787143)
+---
+ dlls/user32/clipboard.c | 41 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/user32/clipboard.c b/dlls/user32/clipboard.c
+index 4a05d40..71a91cd 100644
+--- a/dlls/user32/clipboard.c
++++ b/dlls/user32/clipboard.c
+@@ -584,12 +584,51 @@ INT WINAPI GetClipboardFormatNameA( UINT format, LPSTR buffer, INT maxlen )
+ }
+ 
+ 
++/* is the clipboard currently held open by Wine's own clipboard bridge (explorer's
++ * __wine_clipboard_manager window, which syncs the clipboard with the host desktop)? */
++static BOOL clipboard_held_by_wine_manager(void)
++{
++    static const WCHAR manager_class[] = L"__wine_clipboard_manager";
++    WCHAR buffer[ARRAY_SIZE(manager_class) + 1];
++    HWND owner;
++
++    if (!(owner = NtUserGetOpenClipboardWindow())) return FALSE;
++    if (GetClassNameW( owner, buffer, ARRAY_SIZE(buffer) ) != ARRAY_SIZE(manager_class) - 1) return FALSE;
++    return !wcscmp( buffer, manager_class );
++}
++
+ /**************************************************************************
+  *		OpenClipboard (USER32.@)
++ *
++ * On Windows nothing but applications ever opens the clipboard, so an application
++ * that has just closed it can reopen it straight away.  In Wine, the clipboard
++ * manager thread running in explorer.exe briefly opens it after every change to
++ * export the new contents to the host desktop, and whenever a host application
++ * requests data.  Applications calling OleSetClipboard() twice in a row (MFC's
++ * COleDataSource::SetClipboard, e.g. SOLIDWORKS' Insert Component) then fail with
++ * CLIPBRD_E_CANT_OPEN.  Hide that by waiting a bit while the manager holds the
++ * clipboard; any other owner still makes us fail immediately, as on Windows.
++ * Sent messages are processed while waiting, since the manager may be waiting for
++ * us to render a delayed format (WM_RENDERFORMAT).
+  */
+ BOOL WINAPI OpenClipboard( HWND hwnd )
+ {
+-    return NtUserOpenClipboard( hwnd, 0 );
++    DWORD start = GetTickCount(), err;
++    MSG msg;
++
++    for (;;)
++    {
++        if (NtUserOpenClipboard( hwnd, 0 )) return TRUE;
++        err = GetLastError();
++        if (GetTickCount() - start >= 2000 || !clipboard_held_by_wine_manager())
++        {
++            SetLastError( err );
++            return FALSE;
++        }
++        TRACE( "clipboard held by the clipboard manager, waiting\n" );
++        NtUserMsgWaitForMultipleObjectsEx( 0, NULL, 10, QS_SENDMESSAGE, 0 );
++        PeekMessageW( &msg, 0, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE );
++    }
+ }
+ 
+ 

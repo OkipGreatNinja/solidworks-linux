@@ -1,0 +1,127 @@
+From 750daacba76d4760387ad7396f3e494c7ac16aac Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:23:43 +0100
+Subject: [PATCH 32/36] win32u, opengl32: Add a MirrorFrontBuffer OpenGL
+ option.
+
+SOLIDWORKS draws its FeatureManager hover highlight straight into the
+front buffer, then refreshes that area by copying it from the back
+buffer. Without framebuffer surfaces, Wine renders a child window's
+front buffer through its back buffer, so the copy keeps the highlight.
+With framebuffer surfaces (FramebufferSurfaces or EmulateModeset), front
+and back are separate attachments, as on Windows, and the copy erased the
+highlight at once: it only flashed up when the pointer left the tree.
+
+With HKCU\Software\Wine\OpenGL or
+HKCU\Software\Wine\AppDefaults\<app.exe>\OpenGL "MirrorFrontBuffer" set
+to "Y", double-buffered framebuffer surfaces are flagged, and
+glDrawBuffer(GL_FRONT) or glDrawBuffer(GL_FRONT_LEFT) on the default
+framebuffer then draws to both the front-left and back-left attachments.
+The context keeps the requested buffer as its state, so glGetIntegerv
+reports it, flushes still present the front buffer, and restoring the
+draw buffers after a present mirrors again. It is off by default and has
+no effect on drawables that are not framebuffer surfaces.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit bfb04921380f3b5961afb8e69b1a552efe96d9d3)
+---
+ dlls/opengl32/unix_wgl.c     | 20 ++++++++++++++++++++
+ dlls/win32u/opengl.c         | 11 +++++++++++
+ include/wine/opengl_driver.h |  3 ++-
+ 3 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/opengl32/unix_wgl.c b/dlls/opengl32/unix_wgl.c
+index 31b1ed0..28528d5 100644
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -996,13 +996,33 @@ static GLenum set_default_fbo_draw_buffer( struct opengl_context *ctx, struct op
+     return dst;
+ }
+ 
++/* with the MirrorFrontBuffer option, front buffer drawing also goes to the back buffer */
++static BOOL get_mirrored_front_buffers( struct opengl_drawable *draw, GLenum buf, GLenum buffers[2] )
++{
++    if (!draw->mirror_front || (buf != GL_FRONT && buf != GL_FRONT_LEFT)) return FALSE;
++    buffers[0] = drawable_buffer_from_buffer( draw, GL_FRONT_LEFT );
++    buffers[1] = drawable_buffer_from_buffer( draw, GL_BACK_LEFT );
++    return buffers[0] && buffers[1];
++}
++
+ void wrap_glDrawBuffer( TEB *teb, GLenum buf, PFN_glDrawBuffer p_glDrawBuffer )
+ {
++    const struct opengl_funcs *funcs = teb->glTable;
+     struct opengl_drawable *draw;
+     struct opengl_context *ctx;
++    GLenum buffers[2];
+ 
+     if ((ctx = get_current_context( teb, &draw, NULL, NULL )) && !ctx->draw_fbo)
++    {
++        if (funcs->p_glDrawBuffers && get_mirrored_front_buffers( draw, buf, buffers ))
++        {
++            /* keep the requested buffer as the context state, so it is reported and restored as is */
++            set_default_fbo_draw_buffer( ctx, draw, buf );
++            funcs->p_glDrawBuffers( 2, buffers );
++            return;
++        }
+         buf = set_default_fbo_draw_buffer( ctx, draw, buf );
++    }
+ 
+     p_glDrawBuffer( buf );
+ }
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 6241ffc..32ccf9e 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -84,6 +84,7 @@ static struct opengl_context *root_core, *root_noerror, *root_compat;
+ 
+ static BOOLEAN enabled_extensions[GL_EXTENSION_COUNT];
+ static BOOL use_framebuffer_surfaces;
++static BOOL mirror_front_buffer;
+ static struct wgl_pixel_format *pixel_formats;
+ static UINT formats_count, onscreen_count;
+ 
+@@ -213,6 +214,13 @@ static void init_framebuffer_surfaces(void)
+     free( str );
+ 
+     if (use_framebuffer_surfaces) TRACE( "Using framebuffer surfaces for window drawables\n" );
++
++    /* @@ Wine registry key: HKCU\Software\Wine\OpenGL "MirrorFrontBuffer" (also per application) */
++    if ((str = query_opengl_option( "MirrorFrontBuffer" )))
++        mirror_front_buffer = str[0] == 'y' || str[0] == 'Y' || str[0] == 't' || str[0] == 'T' || str[0] == '1';
++    free( str );
++
++    if (mirror_front_buffer) TRACE( "Mirroring front buffer drawing to the back buffer of framebuffer surfaces\n" );
+ }
+ 
+ static void init_enabled_extensions(void)
+@@ -1269,6 +1277,9 @@ static struct opengl_drawable *framebuffer_surface_create( int format, struct cl
+     {
+         opengl_drawable_map_buffer( &surface->base, GL_BACK_LEFT, GL_COLOR_ATTACHMENT1 );
+         opengl_drawable_map_buffer( &surface->base, GL_BACK, GL_COLOR_ATTACHMENT1 ); /* only back left */
++        /* the window's front buffer is a separate FBO attachment here, unlike with the host front buffer
++         * rendering emulation, where front buffer drawing goes through the back buffer */
++        surface->base.mirror_front = mirror_front_buffer;
+     }
+     if (surface->base.stereo)
+     {
+diff --git a/include/wine/opengl_driver.h b/include/wine/opengl_driver.h
+index c37cb47..9495428 100644
+--- a/include/wine/opengl_driver.h
++++ b/include/wine/opengl_driver.h
+@@ -140,7 +140,7 @@ struct opengl_wow64_str
+ #include "wine/gdi_driver.h"
+ 
+ /* Wine internal opengl driver version, needs to be bumped upon opengl_funcs changes. */
+-#define WINE_OPENGL_DRIVER_VERSION 41
++#define WINE_OPENGL_DRIVER_VERSION 42
+ 
+ struct opengl_drawable;
+ 
+@@ -273,6 +273,7 @@ struct opengl_drawable
+     BOOL                                doublebuffer;   /* pixel format is double buffered */
+     BOOL                                stereo;         /* pixel format is stereo buffered */
+     BOOL                                srgb;           /* default framebuffer is SRGB */
++    BOOL                                mirror_front;   /* drawing to the front buffer also draws to the back buffer */
+     EGLSurface                          surface;        /* surface for EGL based drivers */
+     GLuint                              read_fbo;       /* default read FBO name when emulating framebuffer */
+     GLuint                              draw_fbo;       /* default draw FBO name when emulating framebuffer */

@@ -1,0 +1,231 @@
+From a48b7c55dc78f26cafe320da0c2f447427f4164c Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:15:15 +0100
+Subject: [PATCH 05/36] wininet: Add stubs for the WebSocket API.
+
+Windows 8 / IE10 added HttpWebSocketCompleteUpgrade, HttpWebSocketSend,
+HttpWebSocketReceive, HttpWebSocketClose, HttpWebSocketShutdown and
+HttpWebSocketQueryCloseStatus to wininet. Add the exports, with the
+declarations and types from the Windows SDK's wininet.h, as stubs that
+fail with ERROR_CALL_NOT_IMPLEMENTED.
+
+Some installers detect "Internet Explorer 10 or later" by looking these
+exports up with GetProcAddress: the SOLIDWORKS / 3DEXPERIENCE setup.exe,
+StartTUI.exe and setup_noUAC.exe stubs check for HttpWebSocketReceive
+and refuse to run without it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit f86b07204aa07b6b30771b21be0f7516d6fa08b8)
+---
+ dlls/wininet/http.c           | 62 +++++++++++++++++++++++++++++++++++
+ dlls/wininet/tests/internet.c | 36 ++++++++++++++++++++
+ dlls/wininet/wininet.spec     |  6 ++++
+ include/wininet.h             | 53 ++++++++++++++++++++++++++++++
+ 4 files changed, 157 insertions(+)
+
+diff --git a/dlls/wininet/http.c b/dlls/wininet/http.c
+index b1fed34..b6f4979 100644
+--- a/dlls/wininet/http.c
++++ b/dlls/wininet/http.c
+@@ -6460,6 +6460,68 @@ static BOOL HTTP_DeleteCustomHeader(http_request_t *request, DWORD index)
+ }
+ 
+ 
++/***********************************************************************
++ *          HttpWebSocketCompleteUpgrade (WININET.@)
++ */
++HINTERNET WINAPI HttpWebSocketCompleteUpgrade(HINTERNET request, DWORD_PTR context)
++{
++    FIXME("(%p, %Ix): stub\n", request, context);
++    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++    return NULL;
++}
++
++/***********************************************************************
++ *          HttpWebSocketSend (WININET.@)
++ */
++BOOL WINAPI HttpWebSocketSend(HINTERNET websocket, HTTP_WEB_SOCKET_BUFFER_TYPE type, void *buffer, DWORD len)
++{
++    FIXME("(%p, %d, %p, %lu): stub\n", websocket, type, buffer, len);
++    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++    return FALSE;
++}
++
++/***********************************************************************
++ *          HttpWebSocketReceive (WININET.@)
++ */
++BOOL WINAPI HttpWebSocketReceive(HINTERNET websocket, void *buffer, DWORD len, DWORD *read,
++                                 HTTP_WEB_SOCKET_BUFFER_TYPE *type)
++{
++    FIXME("(%p, %p, %lu, %p, %p): stub\n", websocket, buffer, len, read, type);
++    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++    return FALSE;
++}
++
++/***********************************************************************
++ *          HttpWebSocketClose (WININET.@)
++ */
++BOOL WINAPI HttpWebSocketClose(HINTERNET websocket, USHORT status, void *reason, DWORD len)
++{
++    FIXME("(%p, %u, %p, %lu): stub\n", websocket, status, reason, len);
++    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++    return FALSE;
++}
++
++/***********************************************************************
++ *          HttpWebSocketShutdown (WININET.@)
++ */
++BOOL WINAPI HttpWebSocketShutdown(HINTERNET websocket, USHORT status, void *reason, DWORD len)
++{
++    FIXME("(%p, %u, %p, %lu): stub\n", websocket, status, reason, len);
++    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++    return FALSE;
++}
++
++/***********************************************************************
++ *          HttpWebSocketQueryCloseStatus (WININET.@)
++ */
++BOOL WINAPI HttpWebSocketQueryCloseStatus(HINTERNET websocket, USHORT *status, void *reason, DWORD len,
++                                          DWORD *consumed)
++{
++    FIXME("(%p, %p, %p, %lu, %p): stub\n", websocket, status, reason, len, consumed);
++    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
++    return FALSE;
++}
++
+ /***********************************************************************
+  *          IsHostInProxyBypassList (WININET.@)
+  */
+diff --git a/dlls/wininet/tests/internet.c b/dlls/wininet/tests/internet.c
+index 0ac2ca0..dc5e944 100644
+--- a/dlls/wininet/tests/internet.c
++++ b/dlls/wininet/tests/internet.c
+@@ -2131,6 +2131,41 @@ static void test_format_message(HMODULE hdll)
+ 
+ /* ############################### */
+ 
++static void test_websocket_exports(HMODULE hdll)
++{
++    static const char *names[] =
++    {
++        "HttpWebSocketCompleteUpgrade", "HttpWebSocketSend", "HttpWebSocketReceive",
++        "HttpWebSocketClose", "HttpWebSocketShutdown", "HttpWebSocketQueryCloseStatus",
++    };
++    HINTERNET (WINAPI *pHttpWebSocketCompleteUpgrade)(HINTERNET,DWORD_PTR);
++    unsigned int i;
++    HINTERNET ses, con, req, ws;
++
++    /* present since Windows 8 (IE10); installers check for it to detect IE10 */
++    if (!GetProcAddress(hdll, names[0]))
++    {
++        win_skip("WebSocket API not available\n");
++        return;
++    }
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++        ok(GetProcAddress(hdll, names[i]) != NULL, "%s not exported\n", names[i]);
++
++    /* upgrading a request that was never sent fails */
++    pHttpWebSocketCompleteUpgrade = (void *)GetProcAddress(hdll, names[0]);
++    ses = InternetOpenA(NULL, INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
++    ok(ses != NULL, "InternetOpen failed: %lu\n", GetLastError());
++    con = InternetConnectA(ses, "localhost", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
++    ok(con != NULL, "InternetConnect failed: %lu\n", GetLastError());
++    req = HttpOpenRequestA(con, "GET", "/", NULL, NULL, NULL, 0, 0);
++    ok(req != NULL, "HttpOpenRequest failed: %lu\n", GetLastError());
++    ws = pHttpWebSocketCompleteUpgrade(req, 0);
++    ok(ws == NULL, "got %p\n", ws);
++    InternetCloseHandle(req);
++    InternetCloseHandle(con);
++    InternetCloseHandle(ses);
++}
++
+ START_TEST(internet)
+ {
+     HMODULE hdll;
+@@ -2197,4 +2232,5 @@ START_TEST(internet)
+     test_InternetSetOption();
+     test_end_browser_session();
+     test_format_message(hdll);
++    test_websocket_exports(hdll);
+ }
+diff --git a/dlls/wininet/wininet.spec b/dlls/wininet/wininet.spec
+index 21ee40c..ad8fcab 100644
+--- a/dlls/wininet/wininet.spec
++++ b/dlls/wininet/wininet.spec
+@@ -110,6 +110,12 @@
+ @ stdcall HttpSendRequestExA(long ptr ptr long long)
+ @ stdcall HttpSendRequestExW(long ptr ptr long long)
+ @ stdcall HttpSendRequestW(ptr wstr long ptr long)
++@ stdcall HttpWebSocketClose(ptr long ptr long)
++@ stdcall HttpWebSocketCompleteUpgrade(ptr long)
++@ stdcall HttpWebSocketQueryCloseStatus(ptr ptr ptr long ptr)
++@ stdcall HttpWebSocketReceive(ptr ptr long ptr ptr)
++@ stdcall HttpWebSocketSend(ptr long ptr long)
++@ stdcall HttpWebSocketShutdown(ptr long ptr long)
+ @ stdcall IncrementUrlCacheHeaderData(long ptr)
+ @ stub InternetAlgIdToStringA
+ @ stub InternetAlgIdToStringW
+diff --git a/include/wininet.h b/include/wininet.h
+index 90996ca..a825e06 100644
+--- a/include/wininet.h
++++ b/include/wininet.h
+@@ -1313,6 +1313,59 @@ BOOLAPI HttpQueryInfoA(HINTERNET ,DWORD ,LPVOID ,LPDWORD ,LPDWORD);
+ BOOLAPI HttpQueryInfoW(HINTERNET ,DWORD ,LPVOID ,LPDWORD ,LPDWORD);
+ #define HttpQueryInfo  WINELIB_NAME_AW(HttpQueryInfo)
+ 
++typedef enum _HTTP_WEB_SOCKET_OPERATION
++{
++    HTTP_WEB_SOCKET_SEND_OPERATION     = 0,
++    HTTP_WEB_SOCKET_RECEIVE_OPERATION  = 1,
++    HTTP_WEB_SOCKET_CLOSE_OPERATION    = 2,
++    HTTP_WEB_SOCKET_SHUTDOWN_OPERATION = 3
++} HTTP_WEB_SOCKET_OPERATION;
++
++typedef enum _HTTP_WEB_SOCKET_BUFFER_TYPE
++{
++    HTTP_WEB_SOCKET_UTF8_MESSAGE_TYPE    = 0,
++    HTTP_WEB_SOCKET_UTF8_FRAGMENT_TYPE   = 1,
++    HTTP_WEB_SOCKET_BINARY_MESSAGE_TYPE  = 2,
++    HTTP_WEB_SOCKET_BINARY_FRAGMENT_TYPE = 3,
++    HTTP_WEB_SOCKET_CLOSE_TYPE           = 4,
++    HTTP_WEB_SOCKET_PING_TYPE            = 5,
++    HTTP_WEB_SOCKET_PONG_TYPE            = 6
++} HTTP_WEB_SOCKET_BUFFER_TYPE;
++
++typedef enum _HTTP_WEB_SOCKET_CLOSE_STATUS
++{
++    HTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS                = 1000,
++    HTTP_WEB_SOCKET_ENDPOINT_TERMINATED_CLOSE_STATUS    = 1001,
++    HTTP_WEB_SOCKET_PROTOCOL_ERROR_CLOSE_STATUS         = 1002,
++    HTTP_WEB_SOCKET_INVALID_DATA_TYPE_CLOSE_STATUS      = 1003,
++    HTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS                  = 1005,
++    HTTP_WEB_SOCKET_ABORTED_CLOSE_STATUS                = 1006,
++    HTTP_WEB_SOCKET_INVALID_PAYLOAD_CLOSE_STATUS        = 1007,
++    HTTP_WEB_SOCKET_POLICY_VIOLATION_CLOSE_STATUS       = 1008,
++    HTTP_WEB_SOCKET_MESSAGE_TOO_BIG_CLOSE_STATUS        = 1009,
++    HTTP_WEB_SOCKET_UNSUPPORTED_EXTENSIONS_CLOSE_STATUS = 1010,
++    HTTP_WEB_SOCKET_SERVER_ERROR_CLOSE_STATUS           = 1011,
++    HTTP_WEB_SOCKET_SECURE_HANDSHAKE_ERROR_CLOSE_STATUS = 1015
++} HTTP_WEB_SOCKET_CLOSE_STATUS;
++
++typedef struct _HTTP_WEB_SOCKET_ASYNC_RESULT
++{
++    INTERNET_ASYNC_RESULT       AsyncResult;
++    HTTP_WEB_SOCKET_OPERATION   Operation;
++    HTTP_WEB_SOCKET_BUFFER_TYPE BufferType;
++    DWORD                       dwBytesTransferred;
++} HTTP_WEB_SOCKET_ASYNC_RESULT;
++
++#define HTTP_WEB_SOCKET_MAX_CLOSE_REASON_LENGTH 123
++#define HTTP_WEB_SOCKET_MIN_KEEPALIVE_VALUE     10000
++
++INTERNETAPI HINTERNET WINAPI HttpWebSocketCompleteUpgrade(HINTERNET,DWORD_PTR);
++BOOLAPI HttpWebSocketSend(HINTERNET,HTTP_WEB_SOCKET_BUFFER_TYPE,PVOID,DWORD);
++BOOLAPI HttpWebSocketReceive(HINTERNET,PVOID,DWORD,DWORD*,HTTP_WEB_SOCKET_BUFFER_TYPE*);
++BOOLAPI HttpWebSocketClose(HINTERNET,USHORT,PVOID,DWORD);
++BOOLAPI HttpWebSocketShutdown(HINTERNET,USHORT,PVOID,DWORD);
++BOOLAPI HttpWebSocketQueryCloseStatus(HINTERNET,USHORT*,PVOID,DWORD,DWORD*);
++
+ typedef enum {
+     COOKIE_STATE_UNKNOWN,
+     COOKIE_STATE_ACCEPT,

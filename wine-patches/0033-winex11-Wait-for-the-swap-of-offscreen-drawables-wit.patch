@@ -1,0 +1,43 @@
+From ac98d6666af06fa57ca4654cc238a1f317e70287 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:24:25 +0100
+Subject: [PATCH 33/36] winex11: Wait for the swap of offscreen drawables
+ without GLX_OML_sync_control.
+
+A child window (or another offscreen client surface) is rendered into an
+offscreen drawable whose contents client_surface_present() then copies
+into the window. With GLX_OML_sync_control, x11drv_surface_swap waits for
+the swap with glXWaitForSbcOML before that copy. Without it (NVIDIA's GLX
+does not have it) the copy could run before the swap finished, so the
+window showed the previous frame until the next present. A program that
+presents a change once, as SOLIDWORKS does for its hover highlight,
+never showed it.
+
+Call glFinish before the copy in that case, as x11drv_surface_flush
+already does for offscreen drawables.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fc5d808d3ccdc48e27660b1b6562677f728b4404)
+---
+ dlls/winex11.drv/opengl.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
+index 697bd5a..b8fa487 100644
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -1457,7 +1457,13 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
+         if (pglXWaitForSbcOML) pglXWaitForSbcOML( gdi_display, gl->drawable, target_sbc, &ust, &msc, &sbc );
+     }
+ 
+-    if (offscreen && !pglXWaitForSbcOML) XFlush( gdi_display );
++    if (offscreen && !pglXWaitForSbcOML)
++    {
++        /* without GLX_OML_sync_control, wait for the swap before the drawable is copied to the window,
++         * or the copy may show the previous frame until the next present */
++        if (ctx) funcs->p_glFinish();
++        XFlush( gdi_display );
++    }
+ 
+     client_surface_present( base->client );
+     return TRUE;

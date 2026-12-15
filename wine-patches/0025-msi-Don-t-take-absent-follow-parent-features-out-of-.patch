@@ -1,0 +1,49 @@
+From 3f047003b4227a5a89c71bc7b228b4748d12d3b9 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:13:46 +0100
+Subject: [PATCH 25/36] msi: Don't take absent follow-parent features out of
+ the absent state.
+
+The Feature table documentation says that without
+msidbFeatureAttributesUIDisallowAbsent the installer cannot force a
+msidbFeatureAttributesFollowParent child out of the absent state; it only
+matches its parent's state when it is set to something other than absent.
+Wine copied the parent's state to such children unconditionally, which
+installed features above INSTALLLEVEL or not listed in ADDLOCAL. Level 0
+features are never installed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 63325b51230d5c1c708eaa2de0cebfa574885419)
+---
+ dlls/msi/action.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/msi/action.c b/dlls/msi/action.c
+index 1e536c5..8364c04 100644
+--- a/dlls/msi/action.c
++++ b/dlls/msi/action.c
+@@ -1661,13 +1661,23 @@ static void disable_children( MSIFEATURE *feature, int level )
+     }
+ }
+ 
++static BOOL is_feature_absent( MSIFEATURE *feature )
++{
++    if (feature->ActionRequest == INSTALLSTATE_UNKNOWN)
++        return feature->Installed == INSTALLSTATE_ABSENT || feature->Installed == INSTALLSTATE_UNKNOWN;
++    return feature->ActionRequest == INSTALLSTATE_ABSENT;
++}
++
+ static void follow_parent( MSIFEATURE *feature )
+ {
+     FeatureList *fl;
+ 
+     LIST_FOR_EACH_ENTRY( fl, &feature->Children, FeatureList, entry )
+     {
+-        if (fl->feature->Attributes & msidbFeatureAttributesFollowParent)
++        /* Without msidbFeatureAttributesUIDisallowAbsent, the parent's state
++         * does not take the child out of the absent state. */
++        if ((fl->feature->Attributes & msidbFeatureAttributesFollowParent) && fl->feature->Level > 0 &&
++            ((fl->feature->Attributes & msidbFeatureAttributesUIDisallowAbsent) || !is_feature_absent( fl->feature )))
+         {
+             TRACE("child %s (level %d request %d) follows parent %s (level %d request %d)\n",
+                   debugstr_w(fl->feature->Feature), fl->feature->Level, fl->feature->ActionRequest,

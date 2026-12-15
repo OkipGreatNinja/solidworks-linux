@@ -1,0 +1,176 @@
+From 8ff4542e0e9e9d844523662a0856a6587ee5f783 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:15:50 +0100
+Subject: [PATCH 13/36] shell32: Optionally show SHOpenFolderAndSelectItems
+ items in the host file manager.
+
+On Windows, SHOpenFolderAndSelectItems opens the folder in the user's
+file manager (Explorer) with the items selected. Wine does that in its
+own explorer.exe, which is out of place on a Linux desktop: SOLIDWORKS'
+"Show in Folder" (Welcome dialog > Recent > Documents) is expected to
+show the document in the desktop's file manager.
+
+With HKCU\Software\Wine\Explorer\UseHostFileManager set to "Y", show the
+items through the freedesktop.org org.freedesktop.FileManager1.ShowItems
+D-Bus call, which file managers implement independently of the desktop
+(Nautilus, Dolphin, Nemo, Caja, Thunar, ...) and which D-Bus activates
+when none is running. It is sent with dbus-send, since shell32 has no
+Unix side to talk D-Bus itself. When no FileManager1 service is
+available, the folder of the first item is opened with xdg-open. Items
+that have no file system path (virtual folders), or a host-side failure,
+fall back to Wine's explorer as before.
+
+The default stays Wine's explorer, which the existing tests expect.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7e5e1288c9ced6c8610c2ee193b6aa2828657aef)
+---
+ dlls/shell32/shlfolder.c | 121 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 121 insertions(+)
+
+diff --git a/dlls/shell32/shlfolder.c b/dlls/shell32/shlfolder.c
+index 492116c..9c653e0 100644
+--- a/dlls/shell32/shlfolder.c
++++ b/dlls/shell32/shlfolder.c
+@@ -30,6 +30,7 @@
+ #include "winerror.h"
+ #include "windef.h"
+ #include "winbase.h"
++#include "winternl.h"
+ #include "winreg.h"
+ #include "wingdi.h"
+ #include "winuser.h"
+@@ -625,6 +626,115 @@ HRESULT WINAPI SHCreateLinks( HWND hWnd, LPCSTR lpszDir, LPDATAOBJECT lpDataObje
+     return E_NOTIMPL;
+ }
+ 
++/* Should SHOpenFolderAndSelectItems show items in the host's file manager
++ * instead of Wine's explorer? HKCU\Software\Wine\Explorer, UseHostFileManager */
++static BOOL use_host_file_manager(void)
++{
++    WCHAR buffer[8];
++    DWORD size = sizeof(buffer);
++
++    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Wine\\Explorer", L"UseHostFileManager",
++                     RRF_RT_REG_SZ, NULL, buffer, &size))
++        return FALSE;
++    return buffer[0] == 'y' || buffer[0] == 'Y' || buffer[0] == 't' || buffer[0] == 'T' || buffer[0] == '1';
++}
++
++/* write a Unix path to buffer as a file:// URI */
++static void append_file_uri(char *buffer, const char *path)
++{
++    static const char hex[] = "0123456789ABCDEF";
++    const unsigned char *p;
++
++    strcpy(buffer, "file://");
++    buffer += strlen(buffer);
++    for (p = (const unsigned char *)path; *p; p++)
++    {
++        /* escape everything but unreserved characters and '/'; this also escapes
++         * the ',' that separates dbus-send array elements */
++        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
++            *p == '-' || *p == '.' || *p == '_' || *p == '~' || *p == '/')
++            *buffer++ = *p;
++        else
++        {
++            *buffer++ = '%';
++            *buffer++ = hex[*p >> 4];
++            *buffer++ = hex[*p & 0xf];
++        }
++    }
++    *buffer = 0;
++}
++
++/* Show the items in the host's file manager, using the freedesktop.org
++ * org.freedesktop.FileManager1.ShowItems D-Bus call, which file managers
++ * (Nautilus, Dolphin, Nemo, Caja, Thunar, ...) implement whatever the desktop,
++ * or failing that by opening the folder with xdg-open. */
++static HRESULT show_items_in_host(const ITEMIDLIST *parent, UINT count, PCUITEMID_CHILD_ARRAY items)
++{
++    char *args[] = { (char *)"dbus-send", (char *)"--session", (char *)"--print-reply",
++                     (char *)"--reply-timeout=5000", (char *)"--dest=org.freedesktop.FileManager1",
++                     (char *)"/org/freedesktop/FileManager1",
++                     (char *)"org.freedesktop.FileManager1.ShowItems", NULL, (char *)"string:", NULL };
++    char *open_args[] = { (char *)"xdg-open", NULL, NULL };
++    char *uris = NULL, *ptr, *first = NULL, *unix_path, *slash;
++    WCHAR path[MAX_PATH];
++    HRESULT hr = E_FAIL;
++    size_t len;
++    UINT i;
++
++    for (i = 0; i < count; i++)
++    {
++        ITEMIDLIST *full;
++        BOOL ret;
++
++        /* items may be given relative to the folder, or as absolute pidls */
++        if (!parent || ILFindChild(parent, items[i])) full = ILClone(items[i]);
++        else full = ILCombine(parent, items[i]);
++        if (!full) goto done;
++        ret = SHGetPathFromIDListW(full, path);
++        ILFree(full);
++        if (!ret || !(unix_path = wine_get_unix_file_name(path))) goto done;
++
++        len = uris ? strlen(uris) + 1 /* ',' */ : strlen("array:string:");
++        if (!(ptr = realloc(uris, len + strlen("file://") + 3 * strlen(unix_path) + 1)))
++        {
++            HeapFree(GetProcessHeap(), 0, unix_path);
++            goto done;
++        }
++        if (!uris) strcpy(ptr, "array:string:");
++        else strcat(ptr, ",");
++        uris = ptr;
++        append_file_uri(uris + strlen(uris), unix_path);
++
++        if (!first) first = unix_path;
++        else HeapFree(GetProcessHeap(), 0, unix_path);
++    }
++    if (!first) goto done;
++
++    args[7] = uris;
++    TRACE("ShowItems %s\n", debugstr_a(uris));
++    if (!__wine_unix_spawnvp(args, TRUE))
++    {
++        hr = S_OK;
++        goto done;
++    }
++
++    /* no FileManager1 service: open the folder of the first item instead */
++    if ((slash = strrchr(first, '/')))
++    {
++        if (slash == first) slash[1] = 0;
++        else *slash = 0;
++    }
++    open_args[1] = first;
++    TRACE("xdg-open %s\n", debugstr_a(first));
++    if (!__wine_unix_spawnvp(open_args, FALSE)) hr = S_OK;
++
++done:
++    if (first) HeapFree(GetProcessHeap(), 0, first);
++    free(uris);
++    if (FAILED(hr)) WARN("failed to show items in the host file manager\n");
++    return hr;
++}
++
+ /***********************************************************************
+  *  SHOpenFolderAndSelectItems
+  *
+@@ -659,6 +769,17 @@ HRESULT WINAPI SHOpenFolderAndSelectItems(PCIDLIST_ABSOLUTE pidlFolder, UINT cid
+     if (flags & OFASI_EDIT && cidl > 1)
+         flags &= ~OFASI_EDIT;
+ 
++    if (use_host_file_manager())
++    {
++        if (!cidl)
++        {
++            /* select the folder itself, in its parent */
++            hr = show_items_in_host(NULL, 1, (PCUITEMID_CHILD_ARRAY)&pidlFolder);
++        }
++        else hr = show_items_in_host(pidlFolder, cidl, apidl);
++        if (SUCCEEDED(hr)) return hr;
++    }
++
+     hr = CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_LOCAL_SERVER, &IID_IShellWindows,
+                           (void **)&sw);
+     if (FAILED(hr))

@@ -1,0 +1,54 @@
+From e7e4f6a828394d050f6dfa09ec86cb0426facbd9 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Tue, 15 Dec 2026 15:30:09 +0100
+Subject: [PATCH] comdlg32: Send the initial OnTypeChange before browsing to
+ the start folder.
+
+The item dialog sent the initial IFileDialogEvents::OnTypeChange after
+init_explorerbrowser had browsed to the start folder, so after
+OnFolderChanging and OnFolderChange.
+
+SOLIDWORKS adds an entry to the file type combobox and selects it from its
+OnFolderChange handler. Its OnTypeChange handler removes that entry and
+then reads the text of the selected item, which no longer exists; MFC
+throws and the Open dialog shows "Invalid parameter." and opens nothing.
+The handler only works when the initial OnTypeChange comes before the
+folder notifications, so send it before browsing. GetFolder then returns
+the folder set with SetFolder (or the default folder), as before the
+dialog navigates.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/comdlg32/itemdlg.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index d8c64a2d80..5e1e31820a 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -2183,14 +2183,19 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
+     }
+ 
+     ctrl_container_reparent(This, This->dlg_hwnd);
++
++    /* Notify the initial file type before browsing to the start folder:
++     * OnTypeChange comes before OnFolderChanging and OnFolderChange. SOLIDWORKS
++     * inserts and selects an extra file type entry from OnFolderChange, and its
++     * OnTypeChange handler then removes that entry and reads the selected one. */
++    if(This->filterspec_count)
++        events_OnTypeChange(This);
++
+     init_explorerbrowser(This);
+     init_toolbar(This, hwnd);
+     update_control_text(This);
+     update_layout(This);
+ 
+-    if(This->filterspec_count)
+-        events_OnTypeChange(This);
+-
+     if ((hitem = GetDlgItem(This->dlg_hwnd, IDC_FILENAME)))
+         SetFocus(hitem);
+ 
+-- 
+2.56.1
+

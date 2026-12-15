@@ -1,0 +1,48 @@
+From b9d7a270722e529898d8f8fe393412d53f45e386 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:16:24 +0100
+Subject: [PATCH 16/36] win32u: Don't move or resize child windows in
+ SetWindowPos with HWND_TOPMOST or HWND_NOTOPMOST.
+
+On Windows, SetWindowPos(child, HWND_TOPMOST or HWND_NOTOPMOST, x, y, cx, cy, 0)
+returns TRUE and leaves the child's rectangle alone (user32 win.c
+test_SetWindowPos, currently todo_wine for both). Wine moved and resized
+the child.
+
+SOLIDWORKS paints each PropertyManager group by reading its header
+button's current rectangle, adding a 4 pixel margin and calling
+SetWindowPos(header, HWND_TOPMOST, ...) on every WM_PAINT and
+WM_PRINTCLIENT. On Windows that never moves anything. Under Wine the
+header moved, uncovering part of the page, which painted again: the
+headers slid right by 4 pixels per paint until they were 0 pixels wide,
+and the group headers ("From", "Direction 1", ...) of the Extrude and
+Dimension PropertyManagers showed for a moment and then vanished.
+
+Add SWP_NOMOVE | SWP_NOSIZE for windows that are not top-level when
+HWND_TOPMOST or HWND_NOTOPMOST is passed. Z-order handling is unchanged.
+The todo_wine markers in test_SetWindowPos for these two cases should
+now pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 35c35d209ec753263b22c10fe87d566c74c68195)
+---
+ dlls/win32u/window.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index f742cd9..b6f5d8a 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -4144,8 +4144,11 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
+ 
+         if (winpos->hwndInsertAfter == HWND_TOPMOST || winpos->hwndInsertAfter == HWND_NOTOPMOST)
+         {
+-            HWND parent = NtUserGetAncestor( NtUserGetAncestor( winpos->hwnd, GA_ROOT ), GA_PARENT );
++            HWND root = NtUserGetAncestor( winpos->hwnd, GA_ROOT );
++            HWND parent = NtUserGetAncestor( root, GA_PARENT );
+             if (parent == get_hwnd_message_parent()) return TRUE;
++            /* child windows keep their position and size with HWND_TOPMOST / HWND_NOTOPMOST */
++            if (root != get_full_window_handle( winpos->hwnd )) winpos->flags |= SWP_NOMOVE | SWP_NOSIZE;
+         }
+         else if (winpos->hwndInsertAfter != HWND_TOP && winpos->hwndInsertAfter != HWND_BOTTOM)
+         {

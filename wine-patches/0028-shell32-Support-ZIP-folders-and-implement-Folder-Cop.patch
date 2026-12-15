@@ -1,0 +1,927 @@
+From 36ef5f1cd1f5e407ebd0ad9d3f137642310cb7db Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:20:36 +0100
+Subject: [PATCH 28/36] shell32: Support ZIP folders and implement
+ Folder::CopyHere in shell dispatch objects.
+
+IShellDispatch::NameSpace() of a .zip file, or of a directory inside
+one, now returns a Folder whose Items() lists the archive's entries,
+with paths like C:\dir\archive.zip\sub\file. Folder::CopyHere()
+extracts such items, preserving subdirectories and honouring
+FOF_NOCONFIRMATION and FOF_NOERRORUI, and copies other items with
+SHFileOperationW(). The copy is complete when CopyHere() returns.
+
+Also implement FolderItems::_NewEnum (VBScript For Each) and
+FolderItem::GetFolder, and accept by-reference arguments in
+NameSpace().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 91d3cb68229357b32eda7820632ceda2a5742490)
+---
+ dlls/shell32/shelldispatch.c | 708 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 692 insertions(+), 16 deletions(-)
+
+diff --git a/dlls/shell32/shelldispatch.c b/dlls/shell32/shelldispatch.c
+index 06b853c..3fcd3a4 100644
+--- a/dlls/shell32/shelldispatch.c
++++ b/dlls/shell32/shelldispatch.c
+@@ -33,6 +33,7 @@
+ 
+ #include "shell32_main.h"
+ #include "pidl.h"
++#include "zipfolder.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -65,6 +66,9 @@ typedef struct {
+     IShellFolder2 *folder;
+     PIDLIST_ABSOLUTE pidl;
+     BSTR path;
++    /* set for a folder of a ZIP archive, which has no IShellFolder and no pidl */
++    WCHAR *zip_file;
++    WCHAR *zip_inner;
+ } FolderImpl;
+ 
+ typedef struct {
+@@ -72,9 +76,17 @@ typedef struct {
+     LONG ref;
+     FolderImpl *folder;
+     BSTR *item_names;
++    BOOL *item_is_dir; /* ZIP folders only */
+     LONG item_count;
+ } FolderItemsImpl;
+ 
++typedef struct {
++    IEnumVARIANT IEnumVARIANT_iface;
++    LONG ref;
++    FolderItemsImpl *items;
++    LONG index;
++} FolderItemsEnumImpl;
++
+ typedef struct {
+     FolderItem2 FolderItem2_iface;
+     LONG ref;
+@@ -127,6 +139,19 @@ static inline FolderItemImpl *impl_from_FolderItem(FolderItem2 *iface)
+     return CONTAINING_RECORD(iface, FolderItemImpl, FolderItem2_iface);
+ }
+ 
++static inline FolderItemsEnumImpl *impl_from_IEnumVARIANT(IEnumVARIANT *iface)
++{
++    return CONTAINING_RECORD(iface, FolderItemsEnumImpl, IEnumVARIANT_iface);
++}
++
++static HRESULT create_folder_for_path(const WCHAR *path, Folder **ret);
++
++/* SFGAO attributes of an item of a ZIP folder. Not verified against Windows. */
++static DWORD zip_item_attributes(BOOL is_dir)
++{
++    return is_dir ? SFGAO_FOLDER | SFGAO_BROWSABLE : SFGAO_STREAM;
++}
++
+ static inline FolderItemVerbsImpl *impl_from_FolderItemVerbs(FolderItemVerbs *iface)
+ {
+     return CONTAINING_RECORD(iface, FolderItemVerbsImpl, FolderItemVerbs_iface);
+@@ -1075,6 +1100,12 @@ static HRESULT WINAPI FolderItemImpl_get_Name(FolderItem2 *iface, BSTR *name)
+ 
+     *name = NULL;
+ 
++    if (This->folder->zip_file)
++    {
++        *name = SysAllocString(PathFindFileNameW(This->path ? This->path : This->folder->path));
++        return *name ? S_OK : E_OUTOFMEMORY;
++    }
++
+     if (This->path)
+         hr = SHParseDisplayName(This->path, NULL, &pidl, 0, NULL);
+     else
+@@ -1140,10 +1171,34 @@ static HRESULT WINAPI FolderItemImpl_get_GetLink(FolderItem2 *iface,
+ static HRESULT WINAPI FolderItemImpl_get_GetFolder(FolderItem2 *iface,
+         IDispatch **ppid)
+ {
+-    FIXME("(%p,%p)\n", iface, ppid);
++    FolderItemImpl *This = impl_from_FolderItem(iface);
++    const WCHAR *path = This->path ? This->path : This->folder->path;
++    WCHAR *zip_file, *inner;
++    Folder *folder = NULL;
++    HRESULT hr;
++
++    TRACE("(%p,%p)\n", iface, ppid);
+ 
+     *ppid = NULL;
+-    return E_NOTIMPL;
++
++    /* a ZIP archive, or a directory inside one */
++    if (zip_split_path(path, &zip_file, &inner))
++    {
++        free(zip_file);
++        free(inner);
++    }
++    else if (!(This->attributes & SFGAO_FOLDER))
++    {
++        FIXME("(%p,%p): not a folder\n", iface, ppid);
++        return E_NOTIMPL;
++    }
++
++    hr = create_folder_for_path(path, &folder);
++    if (hr != S_OK || !folder)
++        return hr == S_OK ? E_FAIL : hr;
++
++    *ppid = (IDispatch *)folder;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI FolderItemImpl_get_IsLink(FolderItem2 *iface, VARIANT_BOOL *b)
+@@ -1304,7 +1359,15 @@ static HRESULT FolderItem_Constructor(FolderImpl *folder, const WCHAR *path, Fol
+     This->folder = folder;
+     Folder3_AddRef(&folder->Folder3_iface);
+ 
+-    if (SHParseDisplayName(This->path, NULL, &pidl, ~0u, &This->attributes) == S_OK)
++    if (folder->zip_file)
++    {
++        /* callers set the attributes of items inside the archive */
++        if (!path && !*folder->zip_inner)
++            This->attributes = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSTEM;
++        else if (!path)
++            This->attributes = zip_item_attributes(TRUE);
++    }
++    else if (SHParseDisplayName(This->path, NULL, &pidl, ~0u, &This->attributes) == S_OK)
+         ILFree(pidl);
+ 
+     *item = (FolderItem *)&This->FolderItem2_iface;
+@@ -1360,6 +1423,7 @@ static ULONG WINAPI FolderItemsImpl_Release(FolderItems3 *iface)
+         for (i = 0; i < This->item_count; i++)
+             SysFreeString(This->item_names[i]);
+         free(This->item_names);
++        free(This->item_is_dir);
+         free(This);
+     }
+     return ref;
+@@ -1428,13 +1492,20 @@ static BOOL shellfolder_exists(const WCHAR *path)
+     return SUCCEEDED(hr);
+ }
+ 
++static BOOL folder_exists(FolderImpl *folder)
++{
++    if (folder->zip_file)
++        return GetFileAttributesW(folder->zip_file) != INVALID_FILE_ATTRIBUTES;
++    return shellfolder_exists(folder->path);
++}
++
+ static HRESULT WINAPI FolderItemsImpl_get_Count(FolderItems3 *iface, LONG *count)
+ {
+     FolderItemsImpl *This = impl_from_FolderItems(iface);
+ 
+     TRACE("(%p,%p)\n", iface, count);
+ 
+-    *count = shellfolder_exists(This->folder->path) ? This->item_count : 0;
++    *count = folder_exists(This->folder) ? This->item_count : 0;
+     return S_OK;
+ }
+ 
+@@ -1461,6 +1532,7 @@ static HRESULT WINAPI FolderItemsImpl_Item(FolderItems3 *iface, VARIANT var, Fol
+ {
+     FolderItemsImpl *This = impl_from_FolderItems(iface);
+     BSTR display_name = NULL;
++    LONG item_index = -1;
+     VARIANT index;
+     HRESULT hr;
+ 
+@@ -1468,7 +1540,7 @@ static HRESULT WINAPI FolderItemsImpl_Item(FolderItems3 *iface, VARIANT var, Fol
+ 
+     *item = NULL;
+ 
+-    if (!shellfolder_exists(This->folder->path))
++    if (!folder_exists(This->folder))
+         return S_FALSE;
+ 
+     VariantInit(&index);
+@@ -1485,7 +1557,8 @@ static HRESULT WINAPI FolderItemsImpl_Item(FolderItems3 *iface, VARIANT var, Fol
+             if (V_I4(&index) >= This->item_count || V_I4(&index) < 0)
+                 return S_FALSE;
+ 
+-            display_name = SysAllocString(This->item_names[V_I4(&index)]);
++            item_index = V_I4(&index);
++            display_name = SysAllocString(This->item_names[item_index]);
+             break;
+ 
+         case VT_BSTR:
+@@ -1496,6 +1569,20 @@ static HRESULT WINAPI FolderItemsImpl_Item(FolderItems3 *iface, VARIANT var, Fol
+             if (!V_BSTR(&index))
+                 return S_FALSE;
+ 
++            if (This->folder->zip_file)
++            {
++                LONG i;
++
++                for (i = 0; i < This->item_count; i++)
++                    if (!wcsicmp(PathFindFileNameW(This->item_names[i]), V_BSTR(&index))) break;
++                VariantClear(&index);
++                if (i == This->item_count)
++                    return S_FALSE;
++                item_index = i;
++                display_name = SysAllocString(This->item_names[i]);
++                break;
++            }
++
+             hr = IShellFolder2_ParseDisplayName(This->folder->folder, NULL, NULL, V_BSTR(&index), NULL, &pidl, NULL);
+             VariantClear(&index);
+             if (FAILED(hr))
+@@ -1519,18 +1606,163 @@ static HRESULT WINAPI FolderItemsImpl_Item(FolderItems3 *iface, VARIANT var, Fol
+ 
+     hr = FolderItem_Constructor(This->folder, display_name, item);
+     SysFreeString(display_name);
++    if (hr == S_OK && This->item_is_dir && item_index >= 0)
++        impl_from_FolderItem((FolderItem2 *)*item)->attributes = zip_item_attributes(This->item_is_dir[item_index]);
+     return hr;
+ }
+ 
++static HRESULT FolderItemsEnum_Constructor(FolderItemsImpl *items, LONG index, IEnumVARIANT **ret);
++
++static HRESULT WINAPI FolderItemsEnum_QueryInterface(IEnumVARIANT *iface, REFIID riid, void **ppv)
++{
++    FolderItemsEnumImpl *This = impl_from_IEnumVARIANT(iface);
++
++    TRACE("(%p,%s,%p)\n", iface, debugstr_guid(riid), ppv);
++
++    if (IsEqualIID(&IID_IUnknown, riid) || IsEqualIID(&IID_IEnumVARIANT, riid))
++    {
++        *ppv = &This->IEnumVARIANT_iface;
++        IEnumVARIANT_AddRef(iface);
++        return S_OK;
++    }
++
++    WARN("not implemented for %s\n", debugstr_guid(riid));
++    *ppv = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI FolderItemsEnum_AddRef(IEnumVARIANT *iface)
++{
++    FolderItemsEnumImpl *This = impl_from_IEnumVARIANT(iface);
++    ULONG ref = InterlockedIncrement(&This->ref);
++
++    TRACE("(%p), new refcount=%li\n", iface, ref);
++
++    return ref;
++}
++
++static ULONG WINAPI FolderItemsEnum_Release(IEnumVARIANT *iface)
++{
++    FolderItemsEnumImpl *This = impl_from_IEnumVARIANT(iface);
++    ULONG ref = InterlockedDecrement(&This->ref);
++
++    TRACE("(%p), new refcount=%li\n", iface, ref);
++
++    if (!ref)
++    {
++        FolderItems3_Release(&This->items->FolderItems3_iface);
++        free(This);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI FolderItemsEnum_Next(IEnumVARIANT *iface, ULONG celt, VARIANT *var, ULONG *fetched)
++{
++    FolderItemsEnumImpl *This = impl_from_IEnumVARIANT(iface);
++    ULONG count = 0;
++    LONG total;
++
++    TRACE("(%p,%lu,%p,%p)\n", iface, celt, var, fetched);
++
++    if (!var)
++        return E_INVALIDARG;
++
++    FolderItems3_get_Count(&This->items->FolderItems3_iface, &total);
++    while (count < celt && This->index < total)
++    {
++        FolderItem *item = NULL;
++        VARIANT index;
++
++        V_VT(&index) = VT_I4;
++        V_I4(&index) = This->index++;
++        if (FolderItems3_Item(&This->items->FolderItems3_iface, index, &item) != S_OK || !item)
++            continue;
++        V_VT(&var[count]) = VT_DISPATCH;
++        V_DISPATCH(&var[count]) = (IDispatch *)item;
++        count++;
++    }
++
++    if (fetched) *fetched = count;
++    return count == celt ? S_OK : S_FALSE;
++}
++
++static HRESULT WINAPI FolderItemsEnum_Skip(IEnumVARIANT *iface, ULONG celt)
++{
++    FolderItemsEnumImpl *This = impl_from_IEnumVARIANT(iface);
++    LONG total;
++
++    TRACE("(%p,%lu)\n", iface, celt);
++
++    FolderItems3_get_Count(&This->items->FolderItems3_iface, &total);
++    if (celt > total - This->index)
++    {
++        This->index = max(total, This->index);
++        return S_FALSE;
++    }
++    This->index += celt;
++    return S_OK;
++}
++
++static HRESULT WINAPI FolderItemsEnum_Reset(IEnumVARIANT *iface)
++{
++    FolderItemsEnumImpl *This = impl_from_IEnumVARIANT(iface);
++
++    TRACE("(%p)\n", iface);
++
++    This->index = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI FolderItemsEnum_Clone(IEnumVARIANT *iface, IEnumVARIANT **ret)
++{
++    FolderItemsEnumImpl *This = impl_from_IEnumVARIANT(iface);
++
++    TRACE("(%p,%p)\n", iface, ret);
++
++    if (!ret)
++        return E_POINTER;
++    return FolderItemsEnum_Constructor(This->items, This->index, ret);
++}
++
++static const IEnumVARIANTVtbl FolderItemsEnumVtbl =
++{
++    FolderItemsEnum_QueryInterface,
++    FolderItemsEnum_AddRef,
++    FolderItemsEnum_Release,
++    FolderItemsEnum_Next,
++    FolderItemsEnum_Skip,
++    FolderItemsEnum_Reset,
++    FolderItemsEnum_Clone
++};
++
++static HRESULT FolderItemsEnum_Constructor(FolderItemsImpl *items, LONG index, IEnumVARIANT **ret)
++{
++    FolderItemsEnumImpl *This;
++
++    *ret = NULL;
++    if (!(This = calloc(1, sizeof(*This))))
++        return E_OUTOFMEMORY;
++
++    This->IEnumVARIANT_iface.lpVtbl = &FolderItemsEnumVtbl;
++    This->ref = 1;
++    This->items = items;
++    This->index = index;
++    FolderItems3_AddRef(&items->FolderItems3_iface);
++
++    *ret = &This->IEnumVARIANT_iface;
++    return S_OK;
++}
++
+ static HRESULT WINAPI FolderItemsImpl__NewEnum(FolderItems3 *iface, IUnknown **ppunk)
+ {
+-    FIXME("(%p,%p)\n", iface, ppunk);
++    FolderItemsImpl *This = impl_from_FolderItems(iface);
++
++    TRACE("(%p,%p)\n", iface, ppunk);
+ 
+     if (!ppunk)
+         return E_INVALIDARG;
+ 
+-    *ppunk = NULL;
+-    return E_NOTIMPL;
++    return FolderItemsEnum_Constructor(This, 0, (IEnumVARIANT **)ppunk);
+ }
+ 
+ static HRESULT WINAPI FolderItemsImpl_InvokeVerbEx(FolderItems3 *iface, VARIANT verb, VARIANT args)
+@@ -1608,6 +1840,75 @@ static void idlist_sort(LPITEMIDLIST *idlist, unsigned int l, unsigned int r, IS
+     }
+ }
+ 
++static int __cdecl zip_child_compare(const void *a, const void *b)
++{
++    const struct zip_child *ca = a, *cb = b;
++
++    /* folders first, like file system folders */
++    if (ca->is_dir != cb->is_dir)
++        return ca->is_dir ? -1 : 1;
++    return StrCmpLogicalW(ca->name, cb->name);
++}
++
++static WCHAR *zip_child_path(const WCHAR *dir, const WCHAR *name)
++{
++    size_t len = wcslen(dir);
++    WCHAR *ret;
++
++    if (!(ret = malloc((len + wcslen(name) + 2) * sizeof(WCHAR))))
++        return NULL;
++    wcscpy(ret, dir);
++    if (len && ret[len - 1] != '\\')
++        ret[len++] = '\\';
++    wcscpy(ret + len, name);
++    return ret;
++}
++
++static HRESULT zip_folder_items_init(FolderItemsImpl *This)
++{
++    FolderImpl *folder = This->folder;
++    struct zip_archive *zip;
++    struct zip_child *children;
++    UINT count, i;
++    HRESULT hr;
++
++    /* an unreadable archive is an empty folder */
++    if (FAILED(zip_archive_open(folder->zip_file, &zip)))
++        return S_OK;
++
++    hr = zip_archive_list(zip, folder->zip_inner, &children, &count);
++    zip_archive_close(zip);
++    if (FAILED(hr) || !count)
++        return hr;
++
++    qsort(children, count, sizeof(*children), zip_child_compare);
++
++    This->item_names = calloc(count, sizeof(*This->item_names));
++    This->item_is_dir = calloc(count, sizeof(*This->item_is_dir));
++    if (!This->item_names || !This->item_is_dir)
++    {
++        zip_free_children(children, count);
++        return E_OUTOFMEMORY;
++    }
++
++    for (i = 0; i < count; i++)
++    {
++        WCHAR *path = zip_child_path(folder->path, children[i].name);
++
++        This->item_names[i] = path ? SysAllocString(path) : NULL;
++        free(path);
++        if (!This->item_names[i])
++        {
++            hr = E_OUTOFMEMORY;
++            break;
++        }
++        This->item_is_dir[i] = children[i].is_dir;
++        This->item_count++;
++    }
++    zip_free_children(children, count);
++    return hr;
++}
++
+ static HRESULT FolderItems_Constructor(FolderImpl *folder, FolderItems **ret)
+ {
+     IEnumIDList *enumidlist;
+@@ -1629,6 +1930,17 @@ static HRESULT FolderItems_Constructor(FolderImpl *folder, FolderItems **ret)
+     This->folder = folder;
+     Folder3_AddRef(&folder->Folder3_iface);
+ 
++    if (folder->zip_file)
++    {
++        if (FAILED(hr = zip_folder_items_init(This)))
++        {
++            FolderItemsImpl_Release(&This->FolderItems3_iface);
++            return hr;
++        }
++        *ret = (FolderItems *)&This->FolderItems3_iface;
++        return S_OK;
++    }
++
+     enumidlist = NULL;
+     if (FAILED(hr = IShellFolder2_EnumObjects(folder->folder, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS,
+             &enumidlist)))
+@@ -1731,7 +2043,10 @@ static ULONG WINAPI FolderImpl_Release(Folder3 *iface)
+     {
+         ILFree(This->pidl);
+         SysFreeString(This->path);
+-        IShellFolder2_Release(This->folder);
++        free(This->zip_file);
++        free(This->zip_inner);
++        if (This->folder)
++            IShellFolder2_Release(This->folder);
+         IDispatch_Release(This->application);
+         free(This);
+     }
+@@ -1804,6 +2119,12 @@ static HRESULT WINAPI FolderImpl_get_Title(Folder3 *iface, BSTR *title)
+ 
+     *title = NULL;
+ 
++    if (This->zip_file)
++    {
++        *title = SysAllocString(PathFindFileNameW(This->path));
++        return *title ? S_OK : E_OUTOFMEMORY;
++    }
++
+     if (FAILED(hr = SHBindToParent(This->pidl, &IID_IShellFolder2, (void **)&parent, &last_part)))
+         return hr;
+ 
+@@ -1868,6 +2189,33 @@ static HRESULT WINAPI FolderImpl_ParseName(Folder3 *iface, BSTR name, FolderItem
+ 
+     *item = NULL;
+ 
++    if (This->zip_file)
++    {
++        struct zip_archive *zip;
++        WCHAR *inner, *full;
++        BOOL is_dir = FALSE;
++
++        if (!name || !*name || FAILED(zip_archive_open(This->zip_file, &zip)))
++            return S_FALSE;
++        hr = E_OUTOFMEMORY;
++        if ((inner = zip_child_path(This->zip_inner, name)))
++        {
++            hr = zip_archive_lookup(zip, inner, &is_dir);
++            free(inner);
++        }
++        zip_archive_close(zip);
++        if (FAILED(hr))
++            return hr == E_OUTOFMEMORY ? hr : S_FALSE;
++
++        if (!(full = zip_child_path(This->path, name)))
++            return E_OUTOFMEMORY;
++        hr = FolderItem_Constructor(This, full, item);
++        free(full);
++        if (hr == S_OK)
++            impl_from_FolderItem((FolderItem2 *)*item)->attributes = zip_item_attributes(is_dir);
++        return hr;
++    }
++
+     if (FAILED(IShellFolder2_ParseDisplayName(This->folder, NULL, NULL, name, NULL, &pidl, NULL)))
+         return S_FALSE;
+ 
+@@ -1897,11 +2245,256 @@ static HRESULT WINAPI FolderImpl_MoveHere(Folder3 *iface, VARIANT item, VARIANT
+     return E_NOTIMPL;
+ }
+ 
++struct path_list
++{
++    WCHAR **paths;
++    UINT count;
++    UINT capacity;
++};
++
++static HRESULT path_list_add(struct path_list *list, const WCHAR *path)
++{
++    if (!path || !*path)
++        return E_INVALIDARG;
++
++    if (list->count == list->capacity)
++    {
++        UINT capacity = list->capacity ? list->capacity * 2 : 8;
++        WCHAR **paths;
++
++        if (!(paths = realloc(list->paths, capacity * sizeof(*paths))))
++            return E_OUTOFMEMORY;
++        list->paths = paths;
++        list->capacity = capacity;
++    }
++    if (!(list->paths[list->count] = wcsdup(path)))
++        return E_OUTOFMEMORY;
++    list->count++;
++    return S_OK;
++}
++
++static void path_list_free(struct path_list *list)
++{
++    UINT i;
++
++    for (i = 0; i < list->count; i++)
++        free(list->paths[i]);
++    free(list->paths);
++}
++
++static HRESULT path_list_add_item(struct path_list *list, FolderItem *item)
++{
++    BSTR path = NULL;
++    HRESULT hr;
++
++    if (FAILED(hr = FolderItem_get_Path(item, &path)))
++        return hr;
++    hr = path_list_add(list, path);
++    SysFreeString(path);
++    return hr;
++}
++
++/* Collects the paths of the items given to CopyHere(): a path string, a
++ * FolderItem, a FolderItems collection or a Folder (meaning the folder itself). */
++static HRESULT get_copy_sources(const VARIANT *item, struct path_list *list)
++{
++    FolderItems *items;
++    FolderItem *folder_item;
++    Folder2 *folder;
++    IUnknown *unk;
++    VARIANT var;
++    HRESULT hr;
++
++    VariantInit(&var);
++    if (FAILED(hr = VariantCopyInd(&var, item)))
++        return hr;
++
++    switch (V_VT(&var))
++    {
++    case VT_BSTR:
++        hr = path_list_add(list, V_BSTR(&var));
++        break;
++
++    case VT_DISPATCH:
++    case VT_UNKNOWN:
++        if (!(unk = V_UNKNOWN(&var)))
++        {
++            hr = E_INVALIDARG;
++            break;
++        }
++        if (SUCCEEDED(IUnknown_QueryInterface(unk, &IID_FolderItems, (void **)&items)))
++        {
++            LONG count = 0, i;
++
++            hr = FolderItems_get_Count(items, &count);
++            for (i = 0; SUCCEEDED(hr) && i < count; i++)
++            {
++                VARIANT index;
++
++                V_VT(&index) = VT_I4;
++                V_I4(&index) = i;
++                folder_item = NULL;
++                if (FolderItems_Item(items, index, &folder_item) == S_OK && folder_item)
++                {
++                    hr = path_list_add_item(list, folder_item);
++                    FolderItem_Release(folder_item);
++                }
++            }
++            FolderItems_Release(items);
++        }
++        else if (SUCCEEDED(IUnknown_QueryInterface(unk, &IID_FolderItem, (void **)&folder_item)))
++        {
++            hr = path_list_add_item(list, folder_item);
++            FolderItem_Release(folder_item);
++        }
++        else if (SUCCEEDED(IUnknown_QueryInterface(unk, &IID_Folder2, (void **)&folder)))
++        {
++            folder_item = NULL;
++            if (SUCCEEDED(hr = Folder2_get_Self(folder, &folder_item)) && folder_item)
++            {
++                hr = path_list_add_item(list, folder_item);
++                FolderItem_Release(folder_item);
++            }
++            Folder2_Release(folder);
++        }
++        else
++            hr = E_INVALIDARG;
++        break;
++
++    default:
++        FIXME("unsupported item %s\n", debugstr_variant(&var));
++        hr = E_INVALIDARG;
++        break;
++    }
++
++    VariantClear(&var);
++    return hr;
++}
++
++static FILEOP_FLAGS get_copy_flags(const VARIANT *options)
++{
++    VARIANT var;
++
++    if (V_VT(options) == VT_EMPTY || (V_VT(options) == VT_ERROR && V_ERROR(options) == DISP_E_PARAMNOTFOUND))
++        return 0;
++
++    VariantInit(&var);
++    if (FAILED(VariantChangeType(&var, options, 0, VT_I4)))
++    {
++        WARN("ignoring options %s\n", debugstr_variant(options));
++        return 0;
++    }
++    /* FOF_MULTIDESTFILES makes no sense with a single destination */
++    return LOWORD(V_I4(&var)) & ~FOF_MULTIDESTFILES;
++}
++
++/* Copies files to this folder. Sources inside a ZIP archive ("C:\a.zip\dir\file")
++ * are extracted, which is how zipfldr.dll unpacks archives on Windows; other
++ * sources are copied with SHFileOperationW().
++ *
++ * Windows performs the copy asynchronously and reports errors through its own
++ * UI, so its CopyHere() returns S_OK once the arguments are valid. Here the copy
++ * is complete when CopyHere() returns, which also suits callers polling for the
++ * files to appear. */
+ static HRESULT WINAPI FolderImpl_CopyHere(Folder3 *iface, VARIANT item, VARIANT options)
+ {
+-    FIXME("(%p,%s,%s)\n", iface, debugstr_variant(&item), debugstr_variant(&options));
++    FolderImpl *This = impl_from_Folder(iface);
++    struct path_list sources = { 0 };
++    struct zip_archive *zip = NULL;
++    WCHAR *zip_name = NULL, *from = NULL, *to = NULL;
++    size_t from_len = 0;
++    FILEOP_FLAGS flags;
++    BOOL cancelled = FALSE;
++    HRESULT hr;
++    UINT i;
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p,%s,%s)\n", iface, debugstr_variant(&item), debugstr_variant(&options));
++
++    if (This->zip_file)
++    {
++        FIXME("adding files to a ZIP archive is not supported\n");
++        return E_NOTIMPL;
++    }
++
++    flags = get_copy_flags(&options);
++    if (FAILED(hr = get_copy_sources(&item, &sources)))
++    {
++        path_list_free(&sources);
++        return hr;
++    }
++
++    for (i = 0; i < sources.count && !cancelled; i++)
++    {
++        WCHAR *zip_file, *inner, *new_from;
++        size_t len;
++
++        if (zip_split_path(sources.paths[i], &zip_file, &inner) && *inner)
++        {
++            if (!zip_name || wcsicmp(zip_name, zip_file))
++            {
++                zip_archive_close(zip);
++                zip = NULL;
++                free(zip_name);
++                zip_name = zip_file;
++                zip_file = NULL;
++                if (FAILED(hr = zip_archive_open(zip_name, &zip)))
++                    WARN("cannot open %s: %#lx\n", debugstr_w(zip_name), hr);
++            }
++            if (zip)
++            {
++                hr = zip_archive_extract(zip, inner, This->path, flags);
++                if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
++                    cancelled = TRUE;
++                else if (FAILED(hr))
++                    WARN("extracting %s failed: %#lx\n", debugstr_w(sources.paths[i]), hr);
++            }
++            free(zip_file);
++            free(inner);
++            continue;
++        }
++
++        /* a double null-terminated list for SHFileOperationW() */
++        len = wcslen(sources.paths[i]) + 1;
++        if (!(new_from = realloc(from, (from_len + len + 1) * sizeof(WCHAR))))
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
++        from = new_from;
++        memcpy(from + from_len, sources.paths[i], len * sizeof(WCHAR));
++        from_len += len;
++        from[from_len] = 0;
++    }
++
++    if (from && !cancelled)
++    {
++        SHFILEOPSTRUCTW op = { 0 };
++        size_t to_len = wcslen(This->path);
++        int ret;
++
++        if (!(to = calloc(to_len + 2, sizeof(WCHAR))))
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
++        memcpy(to, This->path, to_len * sizeof(WCHAR));
++
++        op.wFunc = FO_COPY;
++        op.pFrom = from;
++        op.pTo = to;
++        op.fFlags = flags;
++        if ((ret = SHFileOperationW(&op)))
++            WARN("SHFileOperationW failed: %#x\n", ret);
++    }
++    hr = S_OK;
++
++done:
++    zip_archive_close(zip);
++    free(zip_name);
++    free(from);
++    free(to);
++    path_list_free(&sources);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI FolderImpl_GetDetailsOf(Folder3 *iface, VARIANT item, int column, BSTR *str)
+@@ -2003,7 +2596,7 @@ static HRESULT Folder_Constructor(IShellFolder2 *folder, LPITEMIDLIST pidl, Fold
+ 
+     *ret = NULL;
+ 
+-    This = malloc(sizeof(*This));
++    This = calloc(1, sizeof(*This));
+     if (!This)
+         return E_OUTOFMEMORY;
+ 
+@@ -2023,6 +2616,54 @@ static HRESULT Folder_Constructor(IShellFolder2 *folder, LPITEMIDLIST pidl, Fold
+     return hr;
+ }
+ 
++/* A folder for a ZIP archive or a directory inside one, the way the Windows
++ * shell presents archives through zipfldr.dll ("Compressed (zipped) Folders").
++ * It is served by shelldispatch directly instead of a shell namespace
++ * extension, so IShellFolder clients do not see archives as folders. */
++static HRESULT zip_folder_create(const WCHAR *zip_file, const WCHAR *inner, Folder **ret)
++{
++    struct zip_archive *zip;
++    FolderImpl *This;
++    WCHAR *path;
++    BOOL is_dir;
++    HRESULT hr;
++
++    TRACE("(%s,%s)\n", debugstr_w(zip_file), debugstr_w(inner));
++
++    *ret = NULL;
++
++    if (FAILED(hr = zip_archive_open(zip_file, &zip)))
++    {
++        WARN("cannot open %s: %#lx\n", debugstr_w(zip_file), hr);
++        return S_FALSE;
++    }
++    hr = zip_archive_lookup(zip, inner, &is_dir);
++    zip_archive_close(zip);
++    if (FAILED(hr) || !is_dir)
++        return S_FALSE;
++
++    if (!(This = calloc(1, sizeof(*This))))
++        return E_OUTOFMEMORY;
++
++    This->Folder3_iface.lpVtbl = &FolderImpl_Vtbl;
++    This->ref = 1;
++    This->zip_file = wcsdup(zip_file);
++    This->zip_inner = wcsdup(inner);
++    path = *inner ? zip_child_path(zip_file, inner) : wcsdup(zip_file);
++    This->path = path ? SysAllocString(path) : NULL;
++    free(path);
++    IShellDispatch_Constructor(NULL, &IID_IDispatch, (void **)&This->application);
++
++    if (!This->zip_file || !This->zip_inner || !This->path || !This->application)
++    {
++        Folder3_Release(&This->Folder3_iface);
++        return E_OUTOFMEMORY;
++    }
++
++    *ret = (Folder *)&This->Folder3_iface;
++    return S_OK;
++}
++
+ static HRESULT WINAPI ShellDispatch_QueryInterface(IShellDispatch6 *iface,
+         REFIID riid, LPVOID *ppv)
+ {
+@@ -2180,6 +2821,30 @@ static HRESULT create_folder_for_pidl(LPITEMIDLIST pidl, Folder **ret)
+     return Folder_Constructor(folder, pidl, ret);
+ }
+ 
++static HRESULT create_folder_for_path(const WCHAR *path, Folder **ret)
++{
++    WCHAR *zip_file, *inner;
++    LPITEMIDLIST pidl;
++    HRESULT hr;
++
++    *ret = NULL;
++
++    if (zip_split_path(path, &zip_file, &inner))
++    {
++        hr = zip_folder_create(zip_file, inner, ret);
++        free(zip_file);
++        free(inner);
++        return hr;
++    }
++
++    if (FAILED(SHParseDisplayName(path, NULL, &pidl, 0, NULL)))
++        return S_FALSE;
++
++    hr = create_folder_for_pidl(pidl, ret);
++    ILFree(pidl);
++    return hr;
++}
++
+ static HRESULT WINAPI ShellDispatch_NameSpace(IShellDispatch6 *iface,
+         VARIANT dir, Folder **ret)
+ {
+@@ -2203,10 +2868,21 @@ static HRESULT WINAPI ShellDispatch_NameSpace(IShellDispatch6 *iface,
+ 
+             break;
+         case VT_BSTR:
+-            if (FAILED(hr = SHParseDisplayName(V_BSTR(&dir), NULL, &pidl, 0, NULL)))
+-                return S_FALSE;
++            return create_folder_for_path(V_BSTR(&dir), ret);
++        case VT_BYREF | VT_VARIANT:
++        case VT_BYREF | VT_BSTR:
++        case VT_BYREF | VT_I4:
++        case VT_BYREF | VT_I2:
++        {
++            VARIANT var;
+ 
+-            break;
++            VariantInit(&var);
++            if (FAILED(VariantCopyInd(&var, &dir)))
++                return S_FALSE;
++            hr = IShellDispatch6_NameSpace(iface, var, ret);
++            VariantClear(&var);
++            return hr;
++        }
+         default:
+             WARN("Ignoring directory value %s\n", debugstr_variant(&dir));
+             return S_FALSE;

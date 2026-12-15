@@ -1,0 +1,1030 @@
+#!/usr/bin/env bash
+# swl - 3DEXPERIENCE SOLIDWORKS for Makers on Linux (Arch or Debian based), with a patched Wine.
+#
+# No VM, no Bottles, no root at run time. A patched Wine 11.23 (staging) is built
+# from source into ~/.local/opt/wine-sw, next to (not instead of) any system Wine.
+# SOLIDWORKS gets its own Wine prefix in a btrfs subvolume, so it can be snapshotted
+# and rolled back instantly. You sign in with your own 3DEXPERIENCE account.
+#
+# EXPERIMENTAL. Dassault does not support Linux. Things may break on any update.
+#
+# Stages, in order (each one is safe to re-run):
+#   swl doctor                 check this machine; lists anything missing
+#   swl deps                   install missing build/runtime packages (sudo pacman / apt-get)
+#   swl build-wine             build the patched Wine (about 15-30 minutes)
+#   swl prefix                 create the Wine prefix with .NET 4.8, fonts and runtimes
+#   swl webview2 <file.cab>    install Microsoft's WebView2 runtime (needed for sign-in)
+#   swl browser [url]          open Chromium reporting Windows, to download the Launcher
+#   swl launcher <file.msi>    install the 3DEXPERIENCE Launcher you downloaded
+#   swl media [file.zip]       stage the SOLIDWORKS installer media
+#   swl answers --tenant ID    write the installer's answer file
+#   swl cafs                   download and verify the installer archives (~7.6 GB)
+#   swl install                run Dassault's installer
+#   swl run [args]             start SOLIDWORKS
+#
+# Maintenance:
+#   swl snapshot [name]        snapshot the prefix (instant on btrfs)
+#   swl snapshots              list snapshots
+#   swl rollback <name>        restore a snapshot (the current prefix is kept as a snapshot)
+#   swl kill                   stop every Wine process of this prefix
+#   swl wine <cmd...>          run a command in the prefix (e.g. swl wine winecfg)
+#   swl diagnose               versions, GPU, prefix state and recent log lines
+#
+# Environment:
+#   SWL_HOME     data folder        (default ~/.local/share/solidworks-linux)
+#   SWL_GPU      nvidia | integrated | software   (default: nvidia when present)
+#   SWL_NTSYNC=1 use Wine's in-process sync (off by default: .NET hangs with it)
+#   SWL_DEBUG=1  verbose Wine error logging
+#
+# Credits: built on the findings of https://github.com/ezeren76neptune/solidworks-wine
+# (LGPL-2.1); data/ files are taken from it. See NOTICE.
+
+set -Eeuo pipefail
+shopt -s nullglob
+
+# ----------------------------------------------------------------------------- config
+
+readonly SWL_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+readonly DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+readonly CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+readonly STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+
+readonly SWL_HOME="${SWL_HOME:-$DATA_HOME/solidworks-linux}"
+readonly PREFIX="$SWL_HOME/prefix"
+readonly SNAP_DIR="$SWL_HOME/snapshots"
+readonly MEDIA_ENV="$SWL_HOME/media.env"
+readonly WINE_ROOT="${SWL_WINE_ROOT:-$HOME/.local/opt/wine-sw}"
+readonly BUILD_ROOT="$CACHE_HOME/solidworks-linux/build"
+readonly DL_DIR="$CACHE_HOME/solidworks-linux/downloads"
+readonly LOG_DIR="$STATE_HOME/solidworks-linux/logs"
+
+# Pinned sources. The build refuses anything else.
+readonly WINE_VER=11.23
+readonly WINE_COMMIT=6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987
+readonly STAGING_COMMIT=9fbb624cd3dccb18237d7069a3ddb638aadaaa73
+readonly WINETRICKS_VER=20260125
+readonly WINETRICKS_SHA256=431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b
+readonly GECKO_VER=2.47.4
+readonly GECKO_SHA256_X86=26cecc47706b091908f7f814bddb074c61beb8063318e9efc5a7f789857793d6
+readonly GECKO_SHA256_X64=e590b7d988a32d6aa4cf1d8aa3aa3d33766fdd4cf4c89c2dcc2095ecb28d066f
+
+readonly WV2_GUID='{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+readonly WV2_ARGS='--no-sandbox --disable-gpu --disable-gpu-compositing'
+readonly DS_LAUNCHER_DIR='drive_c/ProgramData/DassaultSystemes/3DEXPERIENCELauncher'
+readonly NEED_FREE_GB=35
+readonly AUTO_SNAPSHOTS_KEPT=3
+
+# ----------------------------------------------------------------------------- helpers
+
+LOG_FILE=""
+msg()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+note() { printf '    %s\n' "$*"; }
+warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+on_error() {
+    local code=$? line=$1
+    printf '\033[1;31merror:\033[0m step failed (exit %s at line %s).\n' "$code" "$line" >&2
+    [[ -n "$LOG_FILE" ]] && printf 'Log: %s\n' "$LOG_FILE" >&2
+    exit "$code"
+}
+trap 'on_error $LINENO' ERR
+
+start_log() {
+    mkdir -p "$LOG_DIR"
+    LOG_FILE="$LOG_DIR/$1-$(date +%Y%m%d-%H%M%S).log"
+    exec > >(tee -a "$LOG_FILE") 2>&1
+    msg "Log: $LOG_FILE"
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+need() { local c; for c in "$@"; do have "$c" || die "'$c' is missing. Run: swl doctor"; done; }
+is_btrfs() { [[ "$(findmnt -no FSTYPE -T "$1" 2>/dev/null)" == btrfs ]]; }
+# A btrfs subvolume root always has inode 256; this check needs no root privileges.
+is_subvol() { [[ -d "$1" ]] && is_btrfs "$1" && [[ "$(stat -c %i -- "$1")" == 256 ]]; }
+has_nvidia() { have nvidia-smi && nvidia-smi -L >/dev/null 2>&1; }
+stamp() { mkdir -p "$SWL_HOME/state"; date -Is > "$SWL_HOME/state/$1"; }
+stamped() { [[ -f "$SWL_HOME/state/$1" ]]; }
+
+# Download a URL to a file and check its SHA-256. Keeps verified files.
+fetch() { # url out sha256
+    local url=$1 out=$2 sum=$3
+    if [[ -f "$out" ]] && sha256sum -c --status <<<"$sum  $out"; then return 0; fi
+    mkdir -p "$(dirname -- "$out")"
+    curl -fsSL --retry 5 --retry-delay 3 --proto '=https' -o "$out.part" "$url"
+    sha256sum -c --status <<<"$sum  $out.part" || { rm -f "$out.part"; die "checksum mismatch: $url"; }
+    mv -f "$out.part" "$out"
+}
+
+# --- Wine environment for this prefix
+wine_env() {
+    [[ -x "$WINE_ROOT/bin/wine" ]] || die "The patched Wine is not built yet. Run: swl build-wine"
+    export WINEPREFIX="$PREFIX" WINEARCH=win64
+    export PATH="$WINE_ROOT/bin:$PATH"
+    export WINE="$WINE_ROOT/bin/wine" WINESERVER="$WINE_ROOT/bin/wineserver"
+    export WINEDLLOVERRIDES="winemenubuilder.exe=d${SWL_DLLOVERRIDES:+;$SWL_DLLOVERRIDES}"
+    # .NET Framework's ngen hangs with Wine 11's in-process sync; our Wine has a
+    # switch that makes wineserver fall back to server-side sync.
+    if [[ "${SWL_NTSYNC:-0}" == 1 ]]; then unset WINE_DISABLE_NTSYNC; else export WINE_DISABLE_NTSYNC=1; fi
+    if [[ "${SWL_DEBUG:-0}" == 1 ]]; then export WINEDEBUG="err+all,fixme-all"; else export WINEDEBUG="-all"; fi
+}
+
+gpu_env() {
+    local mode="${SWL_GPU:-}"
+    [[ -n "$mode" ]] || { has_nvidia && mode=nvidia || mode=integrated; }
+    case "$mode" in
+        nvidia)
+            has_nvidia || die "SWL_GPU=nvidia, but no working NVIDIA driver was found."
+            export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only ;;
+        integrated) unset __NV_PRIME_RENDER_OFFLOAD __GLX_VENDOR_LIBRARY_NAME __VK_LAYER_NV_optimus ;;
+        software)   export LIBGL_ALWAYS_SOFTWARE=1 ;;
+        *) die "SWL_GPU must be nvidia, integrated or software (got '$mode')" ;;
+    esac
+    GPU_MODE=$mode
+}
+
+# NVIDIA (PRIME) options from our Wine patches, for sldworks.exe only. They are
+# registry settings, so they also apply when the 3DEXPERIENCE platform starts
+# SOLIDWORKS through the Launcher service. Needs wine_env and gpu_env.
+#   FramebufferSurfaces        separate front/back buffers (SOLIDWORKS draws to the
+#                              front buffer and presents with glFlush)
+#   ChoosePixelFormatFallback  retry without accumulation buffer (else: black view)
+#   MirrorFrontBuffer          front-buffer drawing also lands in the back buffer
+#                              (else: no hover highlight)
+#   FlushRepresentDelay=50     present again 50 ms after the last flush (NVIDIA has
+#                              no GLX_OML_sync_control)
+apply_gl_options() {
+    local glkey='HKCU\Software\Wine\AppDefaults\sldworks.exe\OpenGL' v
+    local -A nv=([FramebufferSurfaces]=Y [ChoosePixelFormatFallback]=Y [MirrorFrontBuffer]=Y [FlushRepresentDelay]=50)
+    for v in "${!nv[@]}"; do
+        if [[ "$GPU_MODE" == nvidia ]]; then
+            wine reg add "$glkey" /v "$v" /d "${nv[$v]}" /f >/dev/null || warn "could not set OpenGL option $v"
+        else
+            wine reg delete "$glkey" /v "$v" /f >/dev/null 2>&1 || true
+        fi
+    done
+    # SOLIDWORKS' "Enhanced graphics performance" pipeline draws no lines on NVIDIA under
+    # Wine (sketch edges, plane borders and the origin stay invisible; faces and points
+    # draw). The classic pipeline draws everything. Only written on NVIDIA.
+    if [[ "$GPU_MODE" == nvidia ]]; then
+        wine reg add 'HKCU\Software\SolidWorks\SOLIDWORKS 2027\Performance' \
+            /v 'Use Performance Pipeline 2020' /t REG_DWORD /d 0 /f >/dev/null \
+            || warn "could not turn off SOLIDWORKS' enhanced graphics pipeline"
+    fi
+}
+
+winetricks_bin() { printf '%s\n' "$DL_DIR/winetricks-$WINETRICKS_VER"; }
+
+wt() { # winetricks verbs...
+    local w; w="$(winetricks_bin)"
+    [[ -x "$w" ]] || die "winetricks missing. Run: swl prefix"
+    "$w" --unattended "$@"
+}
+
+prefix_exists() { [[ -f "$PREFIX/system.reg" ]]; }
+
+# Is a wineserver running for THIS prefix? Other Wine/Proton apps (games) have
+# their own wineservers and must be ignored and never touched.
+prefix_server_running() {
+    local p
+    for p in $(pgrep -u "$UID" -x wineserver 2>/dev/null || true); do
+        # Anti-cheat games' processes can refuse reads of their environment: treat as "not ours".
+        if { tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -qxF "WINEPREFIX=$PREFIX"; then
+            return 0
+        fi
+    done
+    return 1
+}
+require_prefix() { prefix_exists || die "No Wine prefix yet. Run: swl prefix"; }
+
+# Kill this prefix's Wine. Never 'wineserver -w': the Launcher service never exits.
+wine_kill() {
+    [[ -x "$WINE_ROOT/bin/wineserver" ]] || return 0
+    WINEPREFIX="$PREFIX" "$WINE_ROOT/bin/wineserver" -k 2>/dev/null || true
+    local i
+    for i in {1..50}; do
+        prefix_server_running || break
+        WINEPREFIX="$PREFIX" "$WINE_ROOT/bin/wineserver" -k 2>/dev/null || true
+        sleep 0.2
+    done
+}
+
+# Wait for this prefix's wineserver to go idle, but never forever.
+wine_settle() { # [seconds]
+    local t=${1:-600}
+    # Once the Launcher is installed its service never exits; don't wait for it.
+    stamped launcher && ((t > 60)) && t=60
+    timeout "$t" "$WINE_ROOT/bin/wineserver" -w 2>/dev/null || {
+        warn "Wine did not go idle within ${t}s; stopping it."
+        wine_kill
+    }
+}
+
+# Write and import a .reg file: reg_import <name> <writer-function> [args]
+# The file goes to C:\swl\<name>.reg (REGEDIT4, written with printf).
+reg_import() {
+    local name=$1; shift
+    mkdir -p "$PREFIX/drive_c/swl"
+    "$@" > "$PREFIX/drive_c/swl/$name.reg"
+    wine regedit /S "C:\\swl\\$name.reg"
+}
+
+find_c() { # case-insensitive find under drive_c: find_c <relative dir> <name>
+    local d="$PREFIX/drive_c/$1"
+    [[ -d "$d" ]] || return 1
+    local hit
+    hit="$(find "$d" -iname "$2" -type f -print -quit 2>/dev/null || true)"
+    [[ -n "$hit" ]] && printf '%s\n' "$hit"
+}
+
+# Release table. Values that can't be derived from the media name.
+release_info() { # media name -> REL HF LINE CAFVER TSV
+    case "$1" in
+        *R2027x.HF0.6*) REL=R2027x HF=HF0.6 LINE=R429 CAFVER=429.0.6 ;;
+        *R2026x.HF5.9*) REL=R2026x HF=HF5.9 LINE=R428 CAFVER=428.6.9 ;;
+        *) return 1 ;;
+    esac
+    TSV="$SWL_DIR/data/cafs-$REL-$HF.tsv"
+}
+
+load_media() {
+    [[ -f "$MEDIA_ENV" ]] || die "No media staged yet. Run: swl media"
+    # shellcheck source=/dev/null
+    source "$MEDIA_ENV"
+}
+
+# ----------------------------------------------------------------------------- doctor / deps
+
+# Package family from /etc/os-release: arch (Arch, CachyOS, EndeavourOS, Manjaro...)
+# or debian (Debian, Ubuntu, Mint, Pop!_OS...). Anything else is not supported.
+pkg_family() {
+    local id="" like=""
+    if [[ -r /etc/os-release ]]; then
+        id=$(. /etc/os-release && printf '%s' "${ID:-}")
+        like=$(. /etc/os-release && printf '%s' "${ID_LIKE:-}")
+    fi
+    case " $id $like " in
+        *" arch "*) have pacman && { echo arch; return; } ;;
+        *" debian "*|*" ubuntu "*) have apt-get && have dpkg-query && { echo debian; return; } ;;
+    esac
+    if have pacman; then echo arch
+    elif have apt-get && have dpkg-query; then echo debian
+    else echo unknown; fi
+}
+
+# Packages: runtime tools and Wine build dependencies (Arch's wine-staging list,
+# minus mingw-w64-gcc: we cross-compile with clang + lld). Only 64-bit Unix
+# libraries are needed: 32-bit Windows code runs through Wine's new WoW64.
+readonly PKGS_RUNTIME_ARCH=(curl unzip cabextract b3sum python git)
+readonly PKGS_BUILD_ARCH=(base-devel clang lld bison flex perl
+    alsa-lib ffmpeg gnutls gst-plugins-base-libs gtk3 libcups libpulse libva
+    libxcomposite libxinerama libxxf86vm libxcursor libxi libxrandr libxkbcommon
+    mesa opencl-icd-loader pcsclite sdl2 v4l-utils vulkan-icd-loader wayland
+    libunwind libpcap freetype2 fontconfig attr desktop-file-utils)
+# The same set under Debian / Ubuntu names (development headers). NOT TESTED on a
+# Debian system yet: see the documentation.
+readonly PKGS_RUNTIME_DEBIAN=(curl unzip cabextract b3sum python3 git iproute2)
+readonly PKGS_BUILD_DEBIAN=(build-essential clang lld bison flex perl gettext pkg-config
+    libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
+    libgnutls28-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev
+    libcups2-dev libpulse-dev libva-dev libdbus-1-dev libudev-dev libkrb5-dev
+    libx11-dev libxext-dev libxrender-dev libxfixes-dev libxcomposite-dev libxinerama-dev
+    libxxf86vm-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev
+    libgl-dev libegl-dev libosmesa6-dev ocl-icd-opencl-dev libpcsclite-dev libsdl2-dev
+    libv4l-dev libvulkan-dev libwayland-dev libwayland-bin wayland-protocols
+    libunwind-dev libpcap-dev libfreetype-dev libfontconfig-dev libattr1-dev desktop-file-utils)
+
+missing_pkgs() {
+    local p out=()
+    case "$(pkg_family)" in
+        arch)
+            for p in "${PKGS_RUNTIME_ARCH[@]}" "${PKGS_BUILD_ARCH[@]}"; do
+                pacman -Q "$p" >/dev/null 2>&1 || pacman -Qg "$p" >/dev/null 2>&1 || out+=("$p")
+            done ;;
+        debian)
+            for p in "${PKGS_RUNTIME_DEBIAN[@]}" "${PKGS_BUILD_DEBIAN[@]}"; do
+                [[ "$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null)" == "install ok installed" ]] || out+=("$p")
+            done ;;
+        *) return 1 ;;
+    esac
+    if ((${#out[@]})); then printf '%s\n' "${out[@]}"; fi
+}
+
+cmd_doctor() {
+    local ok=1 m free_gb host
+    local fam; fam=$(pkg_family)
+    case "$fam" in
+        arch) msg "system: Arch based (pacman)" ;;
+        debian) msg "system: Debian based (apt)"
+                note "Debian / Ubuntu support is untested; please report what happens" ;;
+        *) die "Neither pacman nor apt-get found: only Arch and Debian based systems are supported." ;;
+    esac
+    mapfile -t m < <(missing_pkgs)
+    if ((${#m[@]})); then ok=0; warn "missing packages: ${m[*]}  -> run: swl deps"; else msg "packages: ok"; fi
+
+    mkdir -p "$SWL_HOME"
+    free_gb=$(( $(df -Pk "$SWL_HOME" | awk 'NR==2{print $4}') / 1024 / 1024 ))
+    if (( free_gb < NEED_FREE_GB )); then ok=0; warn "only ${free_gb} GB free under $SWL_HOME; need about ${NEED_FREE_GB} GB"
+    else msg "disk: ${free_gb} GB free"; fi
+    is_btrfs "$SWL_HOME" && msg "btrfs: yes (instant snapshots)" || note "not btrfs: snapshots are full copies (slower, use space)"
+
+    host=$(hostname -s | cut -c1-15)
+    if getent hosts "$host" >/dev/null; then msg "hostname '$host' resolves"
+    else ok=0; warn "hostname '$host' does not resolve; SOLIDWORKS stalls at start. Add '127.0.1.1 $host' to /etc/hosts"; fi
+
+    if has_nvidia; then msg "GPU: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -1) (PRIME offload)"
+    else note "no NVIDIA GPU found; using the default OpenGL driver"; fi
+    [[ -e /dev/ntsync ]] && note "ntsync present: disabled for this prefix unless SWL_NTSYNC=1"
+    [[ -n "${DISPLAY:-}" ]] && msg "X11/XWayland display: $DISPLAY" || { ok=0; warn "no DISPLAY: Wine needs X11 or XWayland"; }
+    [[ -x "$WINE_ROOT/bin/wine" ]] && msg "patched Wine: $("$WINE_ROOT/bin/wine" --version)" || note "patched Wine not built yet (swl build-wine)"
+    prefix_exists && msg "prefix: $PREFIX" || note "prefix not created yet (swl prefix)"
+    ((ok)) && msg "doctor: no blocking problems" || warn "doctor: fix the warnings above first"
+}
+
+cmd_deps() {
+    local m
+    mapfile -t m < <(missing_pkgs)
+    if ((${#m[@]} == 0)); then msg "All packages are installed."; return 0; fi
+    msg "Installing: ${m[*]}"
+    case "$(pkg_family)" in
+        arch) sudo pacman -S --needed "${m[@]}" ;;
+        debian) sudo apt-get update && sudo apt-get install "${m[@]}" ;;
+        *) die "Neither pacman nor apt-get found: only Arch and Debian based systems are supported." ;;
+    esac
+}
+
+# ----------------------------------------------------------------------------- build-wine
+
+cmd_build_wine() {
+    need git curl make clang lld-link bison flex python3
+    local patches=("$SWL_DIR"/wine-patches/*.patch)
+    ((${#patches[@]})) || die "No patches in $SWL_DIR/wine-patches"
+    start_log build-wine
+    local src="$BUILD_ROOT/wine" stg="$BUILD_ROOT/wine-staging" obj="$BUILD_ROOT/obj"
+    mkdir -p "$BUILD_ROOT"
+
+    msg "Fetching Wine $WINE_VER and wine-staging (pinned commits)"
+    [[ -d "$src/.git" ]] || git clone --filter=blob:none --no-checkout https://gitlab.winehq.org/wine/wine.git "$src"
+    [[ -d "$stg/.git" ]] || git clone --filter=blob:none --no-checkout https://gitlab.winehq.org/wine/wine-staging.git "$stg"
+    git -C "$src" fetch -q origin "refs/tags/wine-$WINE_VER:refs/tags/wine-$WINE_VER"
+    git -C "$stg" fetch -q origin "refs/tags/v$WINE_VER:refs/tags/v$WINE_VER"
+    [[ "$(git -C "$src" rev-parse "wine-$WINE_VER^{commit}")" == "$WINE_COMMIT" ]] || die "wine-$WINE_VER tag does not match the pinned commit"
+    [[ "$(git -C "$stg" rev-parse "v$WINE_VER^{commit}")" == "$STAGING_COMMIT" ]] || die "staging v$WINE_VER tag does not match the pinned commit"
+
+    msg "Applying wine-staging"
+    git -C "$stg" checkout -q -f "$STAGING_COMMIT"
+    git -C "$src" checkout -q -f -B swl-build "$WINE_COMMIT"
+    git -C "$src" clean -q -fdx
+    (cd "$src" && python3 -I "$stg/staging/patchinstall.py" --backend=git-apply --all >/dev/null)
+    git -C "$src" add -A
+    git -C "$src" -c user.name=swl -c user.email=swl@localhost commit -q -m "wine-staging $WINE_VER" --allow-empty
+
+    msg "Applying ${#patches[@]} SOLIDWORKS patches"
+    git -C "$src" -c user.name=swl -c user.email=swl@localhost am -q --3way "${patches[@]}" \
+        || { git -C "$src" am --abort || true; die "a patch did not apply (see log)"; }
+    # No regeneration here: staging's patchinstall already ran autoreconf/make_requests,
+    # and make_makefiles would rewrite Makefiles staging maintains by hand (dcomp tests).
+    if git -C "$src" diff --name-only "HEAD~${#patches[@]}" HEAD | grep -qxE 'configure\.ac|server/protocol\.def'; then
+        die "a patch changes configure.ac or protocol.def; regeneration is not supported here"
+    fi
+
+    msg "Configuring (clang + lld cross-compiler, x86_64 + i386 PE)"
+    rm -rf -- "${obj:?}"; mkdir -p "$obj"
+    # No CROSSLDFLAGS: the PE linker here is lld-link, which rejects GNU ld options like -Wl,-O1.
+    (cd "$obj" && CROSSCFLAGS="-O2 -pipe" \
+        "$src/configure" --prefix="$WINE_ROOT" --disable-tests --enable-archs=x86_64,i386 \
+        --enable-build-id >configure.out 2>&1) || { tail -30 "$obj/configure.out"; die "configure failed"; }
+    grep -iE '^configure: (WARNING|error)' "$obj/configure.out" | sed 's/^/    /' || true
+    ! grep -qi 'gnutls.*not found' "$obj/configure.out" \
+        || die "configure did not find gnutls: the 3DEXPERIENCE sign-in needs TLS. Run: swl deps"
+
+    msg "Compiling with $(nproc) jobs (15-30 minutes)"
+    make -C "$obj" -j"$(nproc)" >"$obj/make.out" 2>&1 || { tail -40 "$obj/make.out"; die "build failed"; }
+
+    msg "Installing to $WINE_ROOT"
+    prefix_server_running && wine_kill
+    if [[ -d "$WINE_ROOT" ]]; then rm -rf -- "${WINE_ROOT:?}.old"; mv -- "$WINE_ROOT" "$WINE_ROOT.old"; fi
+    make -C "$obj" install >/dev/null || { rm -rf -- "${WINE_ROOT:?}"; [[ -d "$WINE_ROOT.old" ]] && mv -- "$WINE_ROOT.old" "$WINE_ROOT"; die "install failed"; }
+    # Gecko (Wine's HTML engine), verified against the hashes in Wine's source.
+    fetch "https://dl.winehq.org/wine/wine-gecko/$GECKO_VER/wine-gecko-$GECKO_VER-x86.msi" \
+        "$WINE_ROOT/share/wine/gecko/wine-gecko-$GECKO_VER-x86.msi" "$GECKO_SHA256_X86"
+    fetch "https://dl.winehq.org/wine/wine-gecko/$GECKO_VER/wine-gecko-$GECKO_VER-x86_64.msi" \
+        "$WINE_ROOT/share/wine/gecko/wine-gecko-$GECKO_VER-x86_64.msi" "$GECKO_SHA256_X64"
+    git -C "$src" log --oneline "$WINE_COMMIT..HEAD" > "$WINE_ROOT/SWL-PATCHES.txt"
+    rm -rf -- "${WINE_ROOT:?}.old"
+    msg "Built: $("$WINE_ROOT/bin/wine" --version)  ($(grep -c . "$WINE_ROOT/SWL-PATCHES.txt") commits on top of $WINE_VER)"
+    stamp build-wine
+}
+
+# ----------------------------------------------------------------------------- prefix
+
+write_prefix_reg() {
+    local d
+    {
+        printf 'REGEDIT4\n\n'
+        # The installer requires .NET 4.8.1 (release 533320). Winetricks has no 4.8.1;
+        # 4.8 runs everything the installer and SOLIDWORKS use.
+        for d in 'HKEY_LOCAL_MACHINE\Software\Microsoft\NET Framework Setup\NDP\v4\Full' \
+                 'HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\NET Framework Setup\NDP\v4\Full'; do
+            printf '[%s]\n"Release"=dword:%08x\n\n' "$d" 533320
+        done
+        # Microsoft's Visual C++ runtimes, not Wine's builtin ones: Wine's VC11 DLLs
+        # have no version resource and its concrt140 lacks GetProcessorCount.
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\n'
+        for d in msvcr110 msvcp110 atl110 vcomp110 concrt140 msvcp140 msvcp140_1 msvcp140_2 \
+                 msvcp140_atomic_wait msvcp140_codecvt_ids vcruntime140 vcruntime140_1 vcomp140 \
+                 vccorlib140 vcamp140; do
+            printf '"%s"="native,builtin"\n' "$d"
+        done
+        printf '\n'
+        # GLX, not EGL: with EGL the 3D view stayed black (and is slower on NVIDIA).
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\X11 Driver]\n"UseEGL"="N"\n\n'
+        # Our win32u option: don't send WM_CAPTURECHANGED to a window that re-takes the
+        # capture it already holds (OK/green-check buttons did nothing; Wine bug 27403).
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\sldworks.exe\\X11 Driver]\n"SkipSelfCaptureChanged"="Y"\n\n'
+        # SOLIDWORKS' NVIDIA-only GL_KTX_buffer_region leaves trails behind drag
+        # previews under Wine; hide it so SOLIDWORKS redraws instead (no effect elsewhere).
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\sldworks.exe\\OpenGL]\n"DisabledExtensions"="GL_KTX_buffer_region"\n\n'
+        # Segoe UI is not in Wine; close matches from the system's Noto fonts.
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]\n'
+        printf '"Segoe UI"="Noto Sans"\n"Segoe UI Semibold"="Noto Sans SemiBold"\n"Segoe UI Light"="Noto Sans Light"\n'
+        printf '"Segoe UI Semilight"="Noto Sans Light"\n"Segoe UI Black"="Noto Sans Black"\n'
+        printf '"Segoe UI Symbol"="DejaVu Sans"\n"Segoe UI Historic"="Noto Sans"\n\n'
+        # SOLIDWORKS keeps its own recent list; Wine's version of the Windows one
+        # writes duplicate .lnk files next to documents.
+        printf '[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer]\n"NoRecentDocsHistory"=dword:00000001\n\n'
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\WineDbg]\n"ShowCrashDialog"=dword:00000000\n\n'
+        # "Show in folder" opens the Linux file manager (our shell32 patch; off by default).
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\Explorer]\n"UseHostFileManager"="Y"\n\n'
+        # WPF windows (SOLIDWORKS Installation Manager) draw black with Direct3D under Wine.
+        printf '[HKEY_CURRENT_USER\\Software\\Microsoft\\Avalon.Graphics]\n"DisableHWAcceleration"=dword:00000001\n\n'
+        # WebView2 (3DEXPERIENCE sign-in): runs only as "Windows 7" under Wine
+        # (Wine bug 58921), and needs these browser flags. This runtime reads the
+        # flags only from this HKLM policy, value name "*".
+        printf '[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\msedgewebview2.exe]\n"Version"="win7"\n\n'
+        printf '[HKEY_LOCAL_MACHINE\\Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments]\n"*"="%s"\n\n' "$WV2_ARGS"
+    }
+}
+
+cmd_prefix() {
+    need curl cabextract unzip
+    start_log prefix
+    mkdir -p "$SWL_HOME" "$DL_DIR"
+    fetch "https://raw.githubusercontent.com/Winetricks/winetricks/$WINETRICKS_VER/src/winetricks" \
+        "$(winetricks_bin)" "$WINETRICKS_SHA256"
+    chmod +x "$(winetricks_bin)"
+    wine_env
+
+    if ! prefix_exists; then
+        if [[ ! -e "$PREFIX" ]] && is_btrfs "$SWL_HOME"; then
+            btrfs subvolume create "$PREFIX" >/dev/null && msg "Created btrfs subvolume $PREFIX"
+        fi
+        mkdir -p "$PREFIX"
+        msg "Creating the 64-bit prefix"
+        # mscoree= : skip the Wine Mono download prompt; .NET 4.8 replaces Mono anyway.
+        WINEDLLOVERRIDES="$WINEDLLOVERRIDES;mscoree=" wineboot --init
+        wine_settle 300
+    else
+        msg "Prefix exists; updating it"
+        wineboot --update
+        wine_settle 300
+    fi
+
+    local installed v
+    installed="$(wt list-installed 2>/dev/null || true)"
+    # .NET 4.8 first and on its own, as the installer expects.
+    for v in dotnet48 corefonts msxml6 vcrun2022; do
+        if grep -qx "$v" <<<"$installed"; then note "$v: already installed"; continue; fi
+        msg "winetricks $v$([[ $v == dotnet48 ]] && echo ' (several minutes; Microsoft windows may appear)')"
+        wt "$v"
+        wine_settle 1200
+    done
+
+    # dotnet48 sets Windows 7; the 3DEXPERIENCE installer refuses anything below 11.
+    msg "Windows version: 11"
+    wt win11
+    wine_settle 120
+
+    msg "Registry settings"
+    reg_import prefix write_prefix_reg
+    wine_settle 120
+
+    stamp prefix
+    msg "Prefix ready. Next: swl webview2 <Microsoft.WebView2.FixedVersionRuntime.*.x64.cab>"
+    note "Get the .cab from https://developer.microsoft.com/microsoft-edge/webview2/ -> 'Fixed Version' -> x64."
+}
+
+# ----------------------------------------------------------------------------- webview2
+
+# The keys the 3DEXPERIENCE sign-in's WebView2 loader looks for.
+write_webview2_reg() { # app-dir version
+    local k='HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate'
+    local esc_app="${1//\\/\\\\}"
+    printf 'REGEDIT4\n\n'
+    printf '[%s\\Clients\\%s]\n"pv"="%s"\n"name"="Microsoft Edge WebView2 Runtime"\n"location"="%s"\n\n' "$k" "$WV2_GUID" "$2" "$esc_app"
+    printf '[%s\\ClientState\\%s]\n"EBWebView"="%s\\\\%s"\n\n' "$k" "$WV2_GUID" "$esc_app" "$2"
+}
+
+# The platform hides SOLIDWORKS from Linux browsers. This opens a separate Chromium
+# profile whose pages see Windows (user agent, navigator.platform, client hints).
+# The DevTools port listens on 127.0.0.1 only, and only while this window is open.
+# Local-network checks are off in this profile only: the platform reaches the Launcher
+# through a frame on http://127.0.0.1:20250 that Chromium 142+ otherwise blocks
+# (LocalNetworkAccessPermissionDenied), leaving "Continue" greyed out.
+cmd_browser() {
+    local url=${1:-https://www.3ds.com/3dexperience} port=9333 prof="$SWL_HOME/chromium-3dx" b
+    # A snap Chromium (Ubuntu's chromium-browser) cannot use a profile under a hidden
+    # folder such as ~/.local/share, so it is skipped.
+    local c snap=0
+    b=""
+    for c in chromium google-chrome-stable chromium-browser; do
+        have "$c" || continue
+        if [[ "$(readlink -f -- "$(command -v "$c")")" == /snap/* ]]; then snap=1; continue; fi
+        b=$c; break
+    done
+    if [[ -z "$b" ]]; then
+        ((snap)) && die "Only a snap Chromium was found, which cannot be used here. Install Google Chrome (.deb from google.com/chrome) or a non-snap Chromium."
+        case "$(pkg_family)" in
+            arch) die "Install Chromium first: sudo pacman -S chromium" ;;
+            *) die "Install Chromium first: sudo apt-get install chromium (Debian), or Google Chrome's .deb (Ubuntu)" ;;
+        esac
+    fi
+    [[ "$url" == https://* ]] || die "Give an https:// address"
+    if curl -s -m1 "http://127.0.0.1:$port/json/version" >/dev/null; then
+        die "Port $port is in use (is a 'swl browser' window already open?)"
+    fi
+    mkdir -p "$prof"
+    if prefix_exists; then
+        # SOLIDWORKS is started from this page: give the Launcher service our GPU setup.
+        wine_env
+        gpu_env
+        apply_gl_options
+        prefix_server_running || wine wineboot >/dev/null 2>&1 || warn "wineboot failed"
+        # The page asks the Launcher (port 20250) whether SOLIDWORKS is installed: if it
+        # is not up yet (first start after a reboot), the page offers to install it.
+        local i
+        for ((i = 0; i < 60; i++)); do
+            ss -ltn 2>/dev/null | grep -qE '[:.]20250\b' && break
+            sleep 1
+        done
+        ((i < 60)) || warn "The 3DEXPERIENCE Launcher did not start; the page may offer to install SOLIDWORKS"
+    fi
+    msg "Opening $b (separate profile; you sign in yourself). Close the window when done."
+    "$b" --user-data-dir="$prof" --remote-debugging-port="$port" --remote-debugging-address=127.0.0.1 \
+        --no-first-run --no-default-browser-check \
+        --disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessForNavigations \
+        "$url" >/dev/null 2>&1 &
+    local bpid=$!
+    python3 -I "$SWL_DIR/tools/win-browser.py" "$port" || warn "the Windows override stopped early"
+    wait "$bpid" 2>/dev/null || true
+    msg "Browser closed. If you downloaded the Launcher: swl launcher ~/Downloads/<file>.msi"
+}
+
+cmd_webview2() {
+    (($# == 1)) || die "Usage: swl webview2 <Microsoft.WebView2.FixedVersionRuntime.<version>.x64.cab | runtime folder>"
+    need cabextract
+    require_prefix
+    wine_env
+    start_log webview2
+    local src tmp="" dir ver name
+    src="$(realpath -e -- "$1")" || die "Not found: $1"
+    if [[ -f "$src" ]]; then
+        [[ "${src,,}" == *.x64.cab ]] || die "Expected the x64 Fixed Version .cab, got: $src"
+        tmp="$(mktemp -d)"
+        cabextract -q -d "$tmp" "$src"
+        dir="$(dirname -- "$(find "$tmp" -name msedgewebview2.exe -print -quit)")"
+        name="$(basename -- "$src")"
+    else
+        dir="$src"; name="$(basename -- "$src")"
+    fi
+    [[ -f "$dir/msedgewebview2.exe" ]] || { [[ -n "$tmp" ]] && rm -rf -- "${tmp:?}"; die "No msedgewebview2.exe in $1"; }
+    ver="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' <<<"$name" | head -1 || true)"
+    [[ -n "$ver" ]] || { [[ -n "$tmp" ]] && rm -rf -- "${tmp:?}"; die "Can't tell the WebView2 version from '$name'"; }
+
+    local app='C:\Program Files (x86)\Microsoft\EdgeWebView\Application'
+    local dest="$PREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application/$ver"
+    msg "Installing WebView2 $ver"
+    mkdir -p "$dest"
+    cp -a "$dir"/. "$dest"/
+    if [[ -n "$tmp" ]]; then rm -rf -- "${tmp:?}"; fi
+
+    reg_import webview2 write_webview2_reg "$app" "$ver"
+    wine_settle 60
+    stamp webview2
+    msg "WebView2 $ver installed."
+    note "Next: sign in at https://www.3ds.com/3dexperience in your browser, open the SOLIDWORKS app,"
+    note "download the 3DEXPERIENCE Launcher when the platform offers it, then: swl launcher <file.msi>"
+}
+
+# ----------------------------------------------------------------------------- launcher
+
+cmd_launcher() {
+    (($# == 1)) || die "Usage: swl launcher <3DEXPERIENCELauncher*.msi>"
+    require_prefix
+    stamped webview2 || die "Install WebView2 first: swl webview2 <file.cab>"
+    local msi
+    msi="$(realpath -e -- "$1")" || die "Not found: $1"
+    [[ "${msi,,}" == *.msi ]] || die "Expected the Launcher .msi, got: $msi"
+    wine_env
+    gpu_env
+    start_log launcher
+    cmd_snapshot "pre-launcher-$(date +%Y%m%d-%H%M%S)" >/dev/null
+    msg "Installing the 3DEXPERIENCE Launcher"
+    wine msiexec /i "$(winepath -w "$msi")" /qb /l*v 'C:\swl\launcher-msi.log' \
+        || warn "msiexec returned an error; see C:\\swl\\launcher-msi.log"
+    register_dslaunch
+    apply_gl_options
+    # Wine runs services on a hidden desktop unless they are "interactive". The Launcher
+    # service starts a helper that must show a "trust this URL?" box; hidden, the
+    # platform's Install button spins forever. Mark it interactive and restart Wine.
+    wine reg add 'HKLM\System\CurrentControlSet\Services\3DEXPERIENCELauncher' /v Type /t REG_DWORD /d 0x110 /f >/dev/null \
+        || warn "Could not mark the Launcher service interactive"
+    wine_kill
+    wine wineboot >/dev/null 2>&1 || true
+    local i
+    for i in $(seq 60); do      # the service takes ~10-30 s to start under Wine
+        ss -ltn 2>/dev/null | grep -qE '[:.](20250)\b' && break
+        sleep 1
+    done
+    if ss -ltn 2>/dev/null | grep -qE '[:.](20250)\b'; then
+        msg "The Launcher service is listening."
+        # The service speaks plain HTTP and answers a bare request with its own JSON.
+        if curl -s --max-time 5 http://127.0.0.1:20250/ | grep -q '"returnCode"'; then
+            msg "The Launcher answers on http://127.0.0.1:20250: the platform should detect it."
+        else
+            warn "The Launcher listens but does not answer on http://127.0.0.1:20250."
+            note "If the platform says the Launcher is not detected, use: swl media <bootstrap.zip>"
+        fi
+    else
+        warn "The Launcher service is not listening yet. Try: swl kill, then swl wine wineboot"
+    fi
+    stamp launcher
+    note "Now open SOLIDWORKS from the 3DEXPERIENCE platform in your browser and press Install."
+    note "When it has downloaded (or fails to unpack), run: swl media"
+    note "Sign in only in the real 3DEXPERIENCE page. Never type your password into a plain grey Wine box."
+}
+
+# ----------------------------------------------------------------------------- media
+
+cmd_media() {
+    require_prefix
+    need unzip
+    local zip
+    if (($# == 1)); then
+        zip="$(realpath -e -- "$1")" || die "Not found: $1"
+    else
+        # The Launcher saves the bootstrap under defaultDataStore\Media\<date>\win_b64\CODE\.
+        zip="$(find "$PREFIX/$DS_LAUNCHER_DIR/defaultDataStore/Media" -iname 'SOLIDWORKS_3DEXP_Desktop*.Windows64.zip' \
+               -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2- || true)"
+        [[ -n "$zip" ]] || die "No SOLIDWORKS media found in the Launcher's store. Pass the .zip: swl media <file.zip>"
+    fi
+    local REL HF LINE CAFVER TSV name
+    name="$(basename -- "$zip")"
+    release_info "$name" || die "Unknown media '$name'. Known: R2027x HF0.6, R2026x HF5.9. Please report it."
+    [[ -f "$TSV" ]] || die "Missing archive list $TSV"
+    start_log media
+    msg "Checking $name"
+    unzip -tq "$zip" >/dev/null || die "The zip is damaged: $zip"
+    local dest="$PREFIX/drive_c/DSInstall"
+    if [[ -d "$dest" ]]; then
+        mv "$dest" "$dest.old-$(date +%Y%m%d-%H%M%S)"
+        note "moved the previous C:\\DSInstall aside"
+    fi
+    mkdir -p "$dest"
+    unzip -q -o "$zip" -d "$dest"
+    local v1
+    v1="$(find "$dest" -maxdepth 3 -type d -path '*.Windows64/1' -print -quit)"
+    [[ -n "$v1" && -f "$v1/setup.exe" ]] || die "No <name>.Windows64/1/setup.exe in the media."
+    {
+        printf 'REL=%q\nHF=%q\nLINE=%q\nCAFVER=%q\nTSV=%q\n' "$REL" "$HF" "$LINE" "$CAFVER" "$TSV"
+        printf 'MEDIA_NAME=%q\nMEDIA_DIR=%q\n' "$(basename -- "$(dirname -- "$v1")")" "$(dirname -- "$v1")"
+    } > "$MEDIA_ENV"
+    stamp media
+    msg "Staged $REL $HF in C:\\DSInstall (Dassault's files unmodified)."
+    note "Next: swl answers --tenant <your platform ID>"
+}
+
+# ----------------------------------------------------------------------------- answers
+
+cmd_answers() {
+    local tenant="" region=us1 reg_region=eu1
+    while (($#)); do
+        case "$1" in
+            --tenant) tenant=${2:-}; shift 2 ;;
+            --region) region=${2:-}; shift 2 ;;
+            --registry-region) reg_region=${2:-}; shift 2 ;;
+            *) die "Unknown option $1. Usage: swl answers --tenant OI000123456 [--region us1] [--registry-region eu1]" ;;
+        esac
+    done
+    [[ "$tenant" =~ ^[A-Za-z0-9]{6,20}$ ]] || die "Give your platform ID: the first part of the platform's address,
+       e.g. https://oi000123456-us1-makers-space.3dexperience.3ds.com -> --tenant OI000123456 --region us1"
+    [[ "$region" =~ ^[a-z]{2}[0-9]$ && "$reg_region" =~ ^[a-z]{2}[0-9]$ ]] || die "Regions look like us1, eu1, ap1."
+    require_prefix
+    load_media
+    local download
+    download="$(awk -F'\t' 'NR==2{print $4}' "$TSV" | sed -E 's#CODE/win_b64/[^/]+$##')"
+    [[ "$download" == https://*/OIF/CAFS/ ]] || die "Can't derive the download location from $TSV"
+    local out="$PREFIX/drive_c/DSInstall/sw-install.json"
+    python3 -I - "$out" "$tenant" "$region" "$reg_region" "$REL" "$LINE" "$download" "$MEDIA_NAME" "$USER" <<'PY'
+import json, sys
+out, tenant, region, reg_region, rel, line, download, media, user = sys.argv[1:]
+tenant = tenant.upper()
+host = '%s-%s-makers' % (tenant.lower(), region)
+registry = 'https://%s-makers-registry.3dexperience.3ds.com' % reg_region
+apps = 'https://%s-compass.3dexperience.3ds.com:443/enovia/resources/AppsMngt' % host
+v = {
+    '3DRegistryURL': registry,
+    'MyAppsURL': apps + '/',
+    'NativeAppsShortcutObject': '-Url=https://%s-space.3dexperience.3ds.com:443/enovia --AppName="SWXCSWK_AP" '
+                                '-MyAppsURL=%s -tenant=%s -monoapp  -RegistryUrl=%s -3DRegistryURL=%s'
+                                % (host, apps, tenant, registry, registry),
+    'PassportUrl': 'https://%s-makers.iam.3dexperience.3ds.com' % reg_region,
+    'SelectProduct': '',
+}
+# XWB = SOLIDWORKS Design for Makers; the rest stay unselected.
+for p in 'DRA DRB DRS E3D IYW SWXCSWK_RP SWXCVIZ_RP SWXMOSI_RP SWXSIMO_RP U3WCSWK_RP UYW W4Y XSM XWA XWB XWC XWD'.split():
+    v['SelectProduct?CODE\\win_b64\\%s.prd' % p] = 'true' if p == 'XWB' else 'false'
+v['TARGET_PATH'] = 'C:\\Program Files\\Dassault Systemes\\SOLIDWORKS 3DEXPERIENCE ' + rel
+v['tenant'] = tenant
+env = {
+    'DSYAdmInstAllowNonCommittedInstall': '1',
+    'DSY_Online_Installation_Caf_Repositiory':   # sic: Dassault's spelling
+        'C:\\ProgramData\\DassaultSystemes\\3DEXPERIENCELauncher\\defaultDataStore\\Cafs\\' + line,
+    'DSY_Online_Installation_DownloadPlatform': download,
+    'DSY_Online_Installation_User': user,
+}
+vol = 'C:\\DSInstall\\' + media
+doc = [{'mode': 'install', 'data': {'volumes': ['%s\\%d' % (vol, i) for i in range(1, 9)], 'vars': v, 'env': env}}]
+with open(out, 'w') as f:
+    json.dump(doc, f, indent=1)
+PY
+    sed -i '/^\(TENANT\|REGION\|REG_REGION\)=/d' "$MEDIA_ENV"
+    printf 'TENANT=%q\nREGION=%q\nREG_REGION=%q\n' "${tenant^^}" "$region" "$reg_region" >> "$MEDIA_ENV"
+    stamp answers
+    msg "Answer file: C:\\DSInstall\\sw-install.json (tenant ${tenant^^}, $region, registry $reg_region)"
+    note "Next: swl cafs"
+}
+
+# ----------------------------------------------------------------------------- cafs
+
+cmd_cafs() {
+    need curl b3sum
+    require_prefix
+    load_media
+    start_log cafs
+    local dest="$PREFIX/$DS_LAUNCHER_DIR/defaultDataStore/Cafs/$LINE/$CAFVER/FULL/CODE/win_b64"
+    mkdir -p "$dest"
+    local total count
+    total=$(awk -F'\t' 'NR>1{s+=$2} END{printf "%.1f", s/1e9}' "$TSV")
+    count=$(($(wc -l < "$TSV") - 1))
+    msg "Downloading $count archives ($total GB) for $REL $HF; resumable, BLAKE3-verified"
+    export dest
+    local failed=0
+    tail -n +2 "$TSV" | sort -t$'\t' -k2,2nr |
+        xargs -P 8 -d '\n' -n 1 bash -c '
+            set -u
+            IFS=$'"'"'\t'"'"' read -r name size hash url <<<"$0"
+            [[ "$url" == https://3ds-software-us-east-1.s3-external-1.amazonaws.com/* ]] || { echo "BAD URL $name" >&2; exit 1; }
+            out="$dest/$name.dsa"
+            ok() { [[ -f "$out" ]] && [[ "$(stat -c %s "$out")" == "$size" ]] && [[ "$(b3sum --no-names "$out")" == "$hash" ]]; }
+            ok && exit 0
+            curl -sS -f -L --retry 5 --retry-delay 3 --proto "=https" -C - -o "$out" "$url" || { rm -f "$out"; curl -sS -f -L --retry 5 --proto "=https" -o "$out" "$url"; } \
+                || { echo "FAILED $name" >&2; exit 1; }
+            ok || { echo "BAD HASH $name" >&2; rm -f "$out"; exit 1; }
+        ' || failed=1
+    local have_n
+    have_n=$(find "$dest" -maxdepth 1 -name '*.dsa' | wc -l)
+    ((failed == 0)) || die "Some archives failed ($have_n/$count present). Re-run 'swl cafs' to resume."
+    stamp cafs
+    msg "All $count archives present and verified."
+    note "Next: swl install"
+}
+
+# ----------------------------------------------------------------------------- install
+
+sw_root_win() { printf 'C:\\Program Files\\Dassault Systemes\\SOLIDWORKS 3DEXPERIENCE %s' "$REL"; }
+sw_root_unix() { printf '%s/drive_c/Program Files/Dassault Systemes/SOLIDWORKS 3DEXPERIENCE %s' "$PREFIX" "$REL"; }
+
+cmd_install() {
+    require_prefix
+    load_media
+    [[ -f "$PREFIX/drive_c/DSInstall/sw-install.json" ]] || die "No answer file. Run: swl answers --tenant <ID>"
+    stamped cafs || die "Archives not downloaded. Run: swl cafs"
+    wine_env
+    gpu_env
+    start_log install
+    cmd_snapshot "pre-install-$(date +%Y%m%d-%H%M%S)" >/dev/null
+    msg "Running Dassault's installer ($REL $HF). Click through its pages."
+    local rc=0
+    (cd -- "$MEDIA_DIR/1" && WINEDEBUG=fixme-all wine setup.exe --multi 'C:\DSInstall\sw-install.json' \
+        --xmlreport 'C:\DSInstall\report.xml' -wait) || rc=$?
+    note "installer exit code: $rc"
+    local logdir
+    logdir="$(ls -dt "$(sw_root_unix)/InstallData/log/"*/ 2>/dev/null | head -1 || true)"
+    if [[ -n "$logdir" && -f "$logdir/Everything.log" ]]; then
+        note "installer log: $logdir/Everything.log"
+        grep -nE 'failed|Error' "$logdir/Everything.log" | tail -5 | sed 's/^/    /' || true
+    fi
+    if find_c "Program Files/Dassault Systemes" 'SLDWORKS.exe' >/dev/null; then
+        stamp install
+        msg "SOLIDWORKS is installed. Start it with: swl run"
+        note "First start: sign in with your 3DEXPERIENCE account in the sign-in window."
+        note "Then turn off Tools > Options > Performance > 'Enhanced graphics performance'."
+    else
+        warn "SLDWORKS.exe is not in the prefix: the SOLIDWORKS step did not complete."
+        note "Run 'swl diagnose' and look at the installer log above. Re-running 'swl install' is safe."
+        return 1
+    fi
+}
+
+# ----------------------------------------------------------------------------- run
+
+find_shortcut() {
+    local lnk
+    for lnk in "$PREFIX/drive_c/users/Public/Desktop/"*.lnk "$PREFIX/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs/"*/*.lnk; do
+        [[ "$(basename -- "$lnk")" =~ ^SOLIDWORKS(\ Design)?\.lnk$ ]] && { printf '%s\n' "$lnk"; return 0; }
+    done
+    return 1
+}
+
+auto_snapshot() {
+    local today; today="auto-$(date +%Y%m%d)"
+    [[ -e "$SNAP_DIR/$today" ]] && return 0
+    cmd_snapshot "$today" >/dev/null 2>&1 || { warn "automatic snapshot failed"; return 0; }
+    local old s
+    mapfile -t old < <(ls -1d "$SNAP_DIR"/auto-* 2>/dev/null | sort | head -n -"$AUTO_SNAPSHOTS_KEPT")
+    for s in "${old[@]}"; do delete_snapshot "$s"; done
+}
+
+cmd_run() {
+    require_prefix
+    wine_env
+    gpu_env
+    local lnk
+    lnk="$(find_shortcut)" || die "No SOLIDWORKS shortcut in the prefix. Run: swl install"
+    # A snapshot a day before starting: the Launcher can update (and remove) the
+    # installed release on its own. 'swl rollback' brings it back.
+    prefix_server_running || auto_snapshot
+    start_log run
+    apply_gl_options
+    msg "Starting SOLIDWORKS (GPU: $GPU_MODE)"
+    local win
+    win="$(winepath -w "$lnk")"
+    wine start /wait "$win" "$@" || warn "SOLIDWORKS exited with code $?"
+}
+
+# ----------------------------------------------------------------------------- snapshots
+
+# Delete a snapshot. Only paths inside SNAP_DIR are accepted. Without root,
+# 'btrfs subvolume delete' fails; clearing read-only and removing the (owned)
+# subvolume with rm works on kernels >= 4.18.
+delete_snapshot() { # path
+    local p="${1:?}"
+    [[ "$(dirname -- "$p")" == "$SNAP_DIR" && -n "$(basename -- "$p")" ]] || die "refusing to delete '$p'"
+    if is_subvol "$p"; then btrfs property set -ts "$p" ro false; fi
+    rm -rf -- "${p:?}"
+}
+
+cmd_snapshot() {
+    require_prefix
+    local name="${1:-manual-$(date +%Y%m%d-%H%M%S)}"
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Snapshot names: letters, digits, . _ -"
+    mkdir -p "$SNAP_DIR"
+    local dest="$SNAP_DIR/$name"
+    [[ -e "$dest" ]] && die "Snapshot '$name' already exists."
+    # A consistent registry needs Wine stopped; only kill it if nothing is installing.
+    if prefix_server_running; then
+        warn "Wine is running; the snapshot may miss unsaved registry changes."
+    fi
+    if is_subvol "$PREFIX"; then
+        btrfs subvolume snapshot -r "$PREFIX" "$dest" >/dev/null
+    else
+        cp -a --reflink=auto "$PREFIX" "$dest"
+    fi
+    msg "Snapshot: $name"
+}
+
+cmd_snapshots() {
+    local s
+    [[ -d "$SNAP_DIR" ]] || { note "no snapshots"; return 0; }
+    for s in "$SNAP_DIR"/*; do printf '%s\t%s\n' "$(basename -- "$s")" "$(date -r "$s" '+%Y-%m-%d %H:%M')"; done
+}
+
+cmd_rollback() {
+    (($# == 1)) || die "Usage: swl rollback <snapshot>   (see: swl snapshots)"
+    local src="$SNAP_DIR/$1"
+    [[ -e "$src" ]] || die "No snapshot '$1'."
+    wine_kill
+    local keep="$SNAP_DIR/before-rollback-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$SNAP_DIR"
+    mv -- "$PREFIX" "$keep"
+    if is_subvol "$src"; then
+        btrfs subvolume snapshot "$src" "$PREFIX" >/dev/null
+    else
+        cp -a --reflink=auto "$src" "$PREFIX"
+    fi
+    msg "Restored '$1'. The previous prefix is kept as $(basename -- "$keep")."
+}
+
+# ----------------------------------------------------------------------------- misc
+
+cmd_kill() { wine_kill; msg "Wine stopped for $PREFIX"; }
+
+# Handler for dslaunch:// links. The platform page uses them to wake the Launcher;
+# on Windows they run "3DEXPERIENCELauncherBackbone.exe bind <link>".
+cmd_dslaunch() {
+    local url=${1:-}
+    # Passed as one argument (no shell); only refuse non-dslaunch links and control characters.
+    [[ "$url" == dslaunch:* && "$url" != *[[:cntrl:]]* ]] || die "Not a dslaunch: link"
+    require_prefix
+    wine_env
+    gpu_env
+    apply_gl_options
+    local exe="$PREFIX/drive_c/Program Files/Dassault Systemes/3DEXPERIENCE Launcher/3DEXPERIENCELauncherBackbone.exe"
+    [[ -f "$exe" ]] || die "The 3DEXPERIENCE Launcher is not installed. Run: swl launcher <file.msi>"
+    exec wine "$exe" bind "$url"
+}
+
+register_dslaunch() {
+    local apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$apps"
+    cat > "$apps/swl-dslaunch.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=3DEXPERIENCE Launcher (Wine)
+Exec="$SWL_DIR/swl" dslaunch %u
+NoDisplay=true
+Terminal=false
+MimeType=x-scheme-handler/dslaunch;
+DESKTOP
+    xdg-mime default swl-dslaunch.desktop x-scheme-handler/dslaunch
+    update-desktop-database "$apps" >/dev/null 2>&1 || true
+    [[ "$(xdg-mime query default x-scheme-handler/dslaunch)" == swl-dslaunch.desktop ]] \
+        && msg "Registered dslaunch:// links with the Launcher in Wine." \
+        || warn "Could not register dslaunch:// links (xdg-mime)."
+}
+
+cmd_wine() {
+    (($#)) || die "Usage: swl wine <command> [args...]   e.g. swl wine winecfg"
+    require_prefix
+    wine_env
+    gpu_env
+    case "$1" in
+        wine|wineserver|wineboot|winecfg|regedit|msiexec|winepath) exec "$@" ;;
+        *) exec wine "$@" ;;
+    esac
+}
+
+cmd_diagnose() {
+    printf '%-16s %s\n' "swl dir:" "$SWL_DIR" "data:" "$SWL_HOME" "Wine:" \
+        "$([[ -x $WINE_ROOT/bin/wine ]] && "$WINE_ROOT/bin/wine" --version || echo 'not built')"
+    [[ -f "$WINE_ROOT/SWL-PATCHES.txt" ]] && printf '%-16s %s\n' "patches:" "$(grep -c . "$WINE_ROOT/SWL-PATCHES.txt")"
+    local s
+    for s in build-wine prefix webview2 launcher media answers cafs install; do
+        printf '%-16s %s\n' "  $s:" "$(stamped "$s" && cat "$SWL_HOME/state/$s" || echo -)"
+    done
+    [[ -f "$MEDIA_ENV" ]] && sed 's/^/  /' "$MEDIA_ENV"
+    if has_nvidia; then
+        printf '%-16s %s\n' "GL (nvidia):" "$(__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p')"
+    fi
+    printf '%-16s %s\n' "GL (default):" "$(glxinfo -B 2>/dev/null | sed -n 's/^OpenGL renderer string: //p')"
+    printf '%-16s %s\n' "wineserver:" "$(prefix_server_running && echo running || echo stopped)"
+    local last
+    last="$(ls -1t "$LOG_DIR"/*.log 2>/dev/null | head -1 || true)"
+    [[ -n "$last" ]] && { printf '\nLast log: %s\n' "$last"; tail -n 25 -- "$last"; }
+    return 0
+}
+
+usage() { sed -n '2,/^$/{s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"; }
+
+main() {
+    ((EUID != 0)) || die "Don't run swl as root."
+    local cmd="${1:-help}"
+    (($#)) && shift
+    case "$cmd" in
+        doctor) cmd_doctor "$@" ;;
+        deps) cmd_deps "$@" ;;
+        build-wine) cmd_build_wine "$@" ;;
+        prefix) cmd_prefix "$@" ;;
+        webview2) cmd_webview2 "$@" ;;
+        browser) cmd_browser "$@" ;;
+        launcher) cmd_launcher "$@" ;;
+        media) cmd_media "$@" ;;
+        answers) cmd_answers "$@" ;;
+        cafs) cmd_cafs "$@" ;;
+        install) cmd_install "$@" ;;
+        run) cmd_run "$@" ;;
+        snapshot) cmd_snapshot "$@" ;;
+        snapshots) cmd_snapshots "$@" ;;
+        rollback) cmd_rollback "$@" ;;
+        kill) cmd_kill "$@" ;;
+        wine) cmd_wine "$@" ;;
+        dslaunch) cmd_dslaunch "$@" ;;
+        register-dslaunch) register_dslaunch ;;
+        diagnose) cmd_diagnose "$@" ;;
+        help|-h|--help) usage ;;
+        *) usage; die "Unknown command: $cmd" ;;
+    esac
+}
+
+main "$@"

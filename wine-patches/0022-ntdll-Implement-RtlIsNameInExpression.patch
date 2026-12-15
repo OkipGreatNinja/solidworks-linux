@@ -1,0 +1,270 @@
+From 119e026e2bdff6d1651032abec6308f02d9a5ca5 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:19:22 +0100
+Subject: [PATCH 22/36] ntdll: Implement RtlIsNameInExpression.
+
+Matches a file name against an expression like FsRtlIsNameInExpression:
+'*' and '?', plus the DOS wildcards '<' (DOS_STAR, anything up to the
+last dot of the name), '>' (DOS_QM, any character but a dot, or nothing
+at a dot or at the end) and '"' (DOS_DOT, a dot, or nothing at the end).
+With IgnoreCase the name is upcased (through UpcaseTable if given) and
+the expression is expected to be upcased already, as documented. An
+empty name only matches an empty expression.
+
+The expression is run as a small NFA over the name, so there is no
+exponential backtracking on patterns with many stars.
+
+Dassault Systemes' V6 runtime (3DEXPERIENCE SOLIDWORKS) resolves this
+export with GetProcAddress and cannot list directories without it; the
+dictionary compile step of the SOLIDWORKS installer (JS0CORBADicExe)
+fails as a result.
+
+(cherry picked from commit e516eca4de658cbb65d7e8903a2c6be92dd6e176)
+---
+ dlls/ntdll/ntdll.spec   |   1 +
+ dlls/ntdll/path.c       | 109 ++++++++++++++++++++++++++++++++++++++++
+ dlls/ntdll/tests/path.c |  65 ++++++++++++++++++++++++
+ include/winternl.h      |   1 +
+ 4 files changed, 176 insertions(+)
+
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 14608fd..6c91975 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -871,6 +871,7 @@
+ @ stdcall -arch=x86_64 -norelay RtlIsEcCode(ptr)
+ @ stdcall RtlIsGenericTableEmpty(ptr)
+ # @ stub RtlIsGenericTableEmptyAvl
++@ stdcall RtlIsNameInExpression(ptr ptr long ptr)
+ @ stdcall RtlIsNameLegalDOS8Dot3(ptr ptr ptr)
+ @ stdcall RtlIsNormalizedString(long wstr long ptr)
+ @ stdcall RtlIsProcessorFeaturePresent(long)
+diff --git a/dlls/ntdll/path.c b/dlls/ntdll/path.c
+index b9db40f..822f234 100644
+--- a/dlls/ntdll/path.c
++++ b/dlls/ntdll/path.c
+@@ -870,6 +870,115 @@ BOOLEAN WINAPI RtlDoesFileExists_U(LPCWSTR file_name)
+ }
+ 
+ 
++/* follow the epsilon transitions of the expression states in 'states' at name position 'pos' */
++static void expression_closure( const WCHAR *expr, ULONG expr_len, const UNICODE_STRING *name,
++                                ULONG pos, BYTE *states )
++{
++    ULONG name_len = name->Length / sizeof(WCHAR), i;
++
++    for (i = 0; i < expr_len; i++)
++    {
++        if (!states[i]) continue;
++        switch (expr[i])
++        {
++        case '*':
++        case '<':  /* DOS_STAR */
++            states[i + 1] = 1;  /* may match zero characters */
++            break;
++        case '>':  /* DOS_QM */
++            /* at a dot or at the end of the name, skip to the end of the run of DOS_QMs */
++            if (pos == name_len || name->Buffer[pos] == '.') states[i + 1] = 1;
++            break;
++        case '"':  /* DOS_DOT */
++            if (pos == name_len) states[i + 1] = 1;  /* matches zero characters at the end */
++            break;
++        }
++    }
++}
++
++/******************************************************************
++ *             RtlIsNameInExpression   (NTDLL.@)
++ *
++ * Checks whether a file name matches a pattern, as FsRtlIsNameInExpression()
++ * does: '*' and '?' are the usual wildcards; '<' (DOS_STAR), '>' (DOS_QM) and
++ * '"' (DOS_DOT) are the DOS wildcards, which kernel32 uses to emulate MS-DOS
++ * matching rules. If ignore_case is set the name is upcased (with upcase_table
++ * if given) and the expression is expected to be upcased already.
++ */
++BOOLEAN WINAPI RtlIsNameInExpression( UNICODE_STRING *expression, UNICODE_STRING *name,
++                                      BOOLEAN ignore_case, WCHAR *upcase_table )
++{
++    const WCHAR *expr = expression->Buffer;
++    ULONG expr_len = expression->Length / sizeof(WCHAR);
++    ULONG name_len = name->Length / sizeof(WCHAR);
++    ULONG pos, i, last_dot = ~0u;
++    BYTE buffer[2 * 64], *states, *cur, *next, *tmp;
++    BOOLEAN ret = FALSE, alive;
++
++    TRACE( "%s %s %u %p\n", debugstr_us(expression), debugstr_us(name), ignore_case, upcase_table );
++
++    if (!name_len || !expr_len) return !name_len && !expr_len;
++    if (expr_len == 1 && expr[0] == '*') return TRUE;
++
++    for (pos = 0; pos < name_len; pos++) if (name->Buffer[pos] == '.') last_dot = pos;
++
++    /* one flag per expression position, plus one for "whole expression matched" */
++    if (2 * (expr_len + 1) <= sizeof(buffer)) states = buffer;
++    else if (!(states = RtlAllocateHeap( GetProcessHeap(), 0, 2 * (expr_len + 1) ))) return FALSE;
++    cur = states;
++    next = states + expr_len + 1;
++
++    memset( cur, 0, expr_len + 1 );
++    cur[0] = 1;
++    expression_closure( expr, expr_len, name, 0, cur );
++
++    for (pos = 0; pos < name_len; pos++)
++    {
++        WCHAR c = name->Buffer[pos];
++
++        if (ignore_case) c = upcase_table ? upcase_table[c] : RtlUpcaseUnicodeChar( c );
++
++        memset( next, 0, expr_len + 1 );
++        for (i = 0; i < expr_len; i++)
++        {
++            if (!cur[i]) continue;
++            switch (expr[i])
++            {
++            case '*':
++                next[i] = 1;
++                break;
++            case '<':  /* DOS_STAR: anything up to, but not including, the last dot of the name */
++                if (c != '.' || pos < last_dot) next[i] = 1;
++                break;
++            case '?':
++                next[i + 1] = 1;
++                break;
++            case '>':  /* DOS_QM: any character but a dot */
++                if (c != '.') next[i + 1] = 1;
++                break;
++            case '"':  /* DOS_DOT: a dot */
++                if (c == '.') next[i + 1] = 1;
++                break;
++            default:
++                if (expr[i] == c) next[i + 1] = 1;
++                break;
++            }
++        }
++        expression_closure( expr, expr_len, name, pos + 1, next );
++
++        tmp = cur;
++        cur = next;
++        next = tmp;
++        for (i = alive = 0; i <= expr_len && !alive; i++) alive = cur[i];
++        if (!alive) break;
++    }
++    if (pos == name_len) ret = cur[expr_len];
++
++    if (states != buffer) RtlFreeHeap( GetProcessHeap(), 0, states );
++    return ret;
++}
++
++
+ /******************************************************************
+  *             RtlIsNameLegalDOS8Dot3   (NTDLL.@)
+  *
+diff --git a/dlls/ntdll/tests/path.c b/dlls/ntdll/tests/path.c
+index 20bd8a7..8702469 100644
+--- a/dlls/ntdll/tests/path.c
++++ b/dlls/ntdll/tests/path.c
+@@ -36,6 +36,7 @@ static UINT (WINAPI *pRtlDetermineDosPathNameType_U)( PCWSTR path );
+ static ULONG (WINAPI *pRtlIsDosDeviceName_U)( PCWSTR dos_name );
+ static NTSTATUS (WINAPI *pRtlOemStringToUnicodeString)(UNICODE_STRING *, const STRING *, BOOLEAN );
+ static BOOLEAN (WINAPI *pRtlIsNameLegalDOS8Dot3)(const UNICODE_STRING*,POEM_STRING,PBOOLEAN);
++static BOOLEAN (WINAPI *pRtlIsNameInExpression)(UNICODE_STRING*,UNICODE_STRING*,BOOLEAN,WCHAR*);
+ static DWORD (WINAPI *pRtlGetFullPathName_U)(const WCHAR*,ULONG,WCHAR*,WCHAR**);
+ static BOOLEAN (WINAPI *pRtlDosPathNameToNtPathName_U)(const WCHAR*, UNICODE_STRING*, WCHAR**, CURDIR*);
+ static NTSTATUS (WINAPI *pRtlDosPathNameToNtPathName_U_WithStatus)(const WCHAR*, UNICODE_STRING*, WCHAR**, CURDIR*);
+@@ -822,6 +823,68 @@ static void test_RtlSetCurrentDirectory_U(void)
+     ok( bret, "got error %ld.\n", GetLastError() );
+ }
+ 
++static void test_RtlIsNameInExpression(void)
++{
++    static const struct
++    {
++        const WCHAR *expr;
++        const WCHAR *name;
++        BOOLEAN ignore_case;
++        BOOLEAN ret;
++    }
++    tests[] =
++    {
++        { L"",        L"",         FALSE, TRUE },
++        { L"",        L"A",        FALSE, FALSE },
++        { L"A",       L"",         FALSE, FALSE },
++        { L"*",       L"",         FALSE, FALSE },
++        { L"*",       L"FOO.TXT",  FALSE, TRUE },
++        { L"*.TXT",   L"FOO.TXT",  FALSE, TRUE },
++        { L"*.TXT",   L"foo.txt",  FALSE, FALSE },
++        { L"*.TXT",   L"foo.txt",  TRUE,  TRUE },
++        { L"*.TXT",   L"FOO.TXT2", FALSE, FALSE },
++        { L"*.*",     L"FOO",      FALSE, FALSE },
++        { L"*.*",     L"FOO.",     FALSE, TRUE },
++        { L"*A*B",    L"XAYB",     FALSE, TRUE },
++        { L"*A*B",    L"XAYBC",    FALSE, FALSE },
++        { L"A?C",     L"ABC",      FALSE, TRUE },
++        { L"A?C",     L"AC",       FALSE, FALSE },
++        { L"A?",      L"A",        FALSE, FALSE },
++        /* DOS_STAR */
++        { L"<",       L"AB",       FALSE, TRUE },
++        { L"<.TXT",   L"A.B.TXT",  FALSE, TRUE },
++        { L"<.<",     L"A.B",      FALSE, TRUE },
++        /* DOS_QM */
++        { L">>>.TXT", L"AB.TXT",   FALSE, TRUE },
++        { L">>>.TXT", L"ABCD.TXT", FALSE, FALSE },
++        { L"A>",      L"A",        FALSE, TRUE },
++        { L"A>",      L"AB",       FALSE, TRUE },
++        { L"A>",      L"ABC",      FALSE, FALSE },
++        /* DOS_DOT */
++        { L"FOO\"",   L"FOO",      FALSE, TRUE },
++        { L"FOO\"",   L"FOO.",     FALSE, TRUE },
++        { L"FOO\"",   L"FOOX",     FALSE, FALSE },
++    };
++    UNICODE_STRING expr, name;
++    unsigned int i;
++    BOOLEAN ret;
++
++    if (!pRtlIsNameInExpression)
++    {
++        win_skip( "RtlIsNameInExpression is not available\n" );
++        return;
++    }
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        RtlInitUnicodeString( &expr, tests[i].expr );
++        RtlInitUnicodeString( &name, tests[i].name );
++        ret = pRtlIsNameInExpression( &expr, &name, tests[i].ignore_case, NULL );
++        ok( ret == tests[i].ret, "%u: %s %s %u: got %u\n", i, debugstr_w(tests[i].expr),
++            debugstr_w(tests[i].name), tests[i].ignore_case, ret );
++    }
++}
++
+ START_TEST(path)
+ {
+     HMODULE mod = GetModuleHandleA("ntdll.dll");
+@@ -832,6 +895,7 @@ START_TEST(path)
+     pRtlIsDosDeviceName_U = (void *)GetProcAddress(mod,"RtlIsDosDeviceName_U");
+     pRtlOemStringToUnicodeString = (void *)GetProcAddress(mod,"RtlOemStringToUnicodeString");
+     pRtlIsNameLegalDOS8Dot3 = (void *)GetProcAddress(mod,"RtlIsNameLegalDOS8Dot3");
++    pRtlIsNameInExpression = (void *)GetProcAddress(mod,"RtlIsNameInExpression");
+     pRtlGetFullPathName_U = (void *)GetProcAddress(mod,"RtlGetFullPathName_U");
+     pRtlDosPathNameToNtPathName_U = (void *)GetProcAddress(mod, "RtlDosPathNameToNtPathName_U");
+     pRtlDosPathNameToNtPathName_U_WithStatus = (void *)GetProcAddress(mod, "RtlDosPathNameToNtPathName_U_WithStatus");
+@@ -841,6 +905,7 @@ START_TEST(path)
+     test_RtlDetermineDosPathNameType_U();
+     test_RtlIsDosDeviceName_U();
+     test_RtlIsNameLegalDOS8Dot3();
++    test_RtlIsNameInExpression();
+     test_RtlGetFullPathName_U();
+     test_RtlDosPathNameToNtPathName_U();
+     test_nt_names();
+diff --git a/include/winternl.h b/include/winternl.h
+index 94d044d..fd3241f 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -5322,6 +5322,7 @@ NTSYSAPI BOOL      WINAPI RtlIsCriticalSectionLockedByThread(RTL_CRITICAL_SECTIO
+ NTSYSAPI BOOLEAN   WINAPI RtlIsCurrentProcess(HANDLE);
+ NTSYSAPI BOOLEAN   WINAPI RtlIsCurrentThread(HANDLE);
+ NTSYSAPI ULONG     WINAPI RtlIsDosDeviceName_U(PCWSTR);
++NTSYSAPI BOOLEAN   WINAPI RtlIsNameInExpression(UNICODE_STRING*,UNICODE_STRING*,BOOLEAN,WCHAR*);
+ NTSYSAPI BOOLEAN   WINAPI RtlIsNameLegalDOS8Dot3(const UNICODE_STRING*,POEM_STRING,PBOOLEAN);
+ NTSYSAPI NTSTATUS  WINAPI RtlIsNormalizedString(ULONG,const WCHAR*,INT,BOOLEAN*);
+ NTSYSAPI BOOLEAN   WINAPI RtlIsProcessorFeaturePresent(UINT);

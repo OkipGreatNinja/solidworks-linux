@@ -1,0 +1,169 @@
+From 4b310541bfac2c62b521dd8700ae2e0184adbdcf Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:13:46 +0100
+Subject: [PATCH 26/36] msi/tests: Test feature states in a parent/child
+ feature tree.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7b2bf04e56901df43d417ea89a898876e61a70fe)
+---
+ dlls/msi/tests/package.c | 139 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 139 insertions(+)
+
+diff --git a/dlls/msi/tests/package.c b/dlls/msi/tests/package.c
+index e0735a0..884a002 100644
+--- a/dlls/msi/tests/package.c
++++ b/dlls/msi/tests/package.c
+@@ -5476,6 +5476,144 @@ static void test_featureparents(void)
+     DeleteFileA(msifile);
+ }
+ 
++static MSIHANDLE create_feature_tree_package( const char *addlocal )
++{
++    MSIHANDLE hdb, hpkg = 0;
++    char buf[64];
++    UINT r;
++
++    hdb = create_package_db();
++    ok( hdb, "failed to create package database\n" );
++
++    add_directory_entry( hdb, "'TARGETDIR', '', 'SourceDir'" );
++
++    create_feature_table( hdb );
++    create_component_table( hdb );
++    create_feature_components_table( hdb );
++    create_file_table( hdb );
++    create_property_table( hdb );
++
++    add_feature_entry( hdb, "'parent', '', '', '', 2, 1, '', 0" );
++    add_feature_entry( hdb, "'child', 'parent', '', '', 2, 1, '', 0" );
++    add_feature_entry( hdb, "'sibling', 'parent', '', '', 2, 1, '', 0" );
++    /* msidbFeatureAttributesFollowParent */
++    add_feature_entry( hdb, "'follow', 'parent', '', '', 2, 1, '', 2" );
++    /* msidbFeatureAttributesFollowParent | msidbFeatureAttributesDisallowAdvertise, high level */
++    add_feature_entry( hdb, "'follow_high', 'parent', '', '', 2, 200, '', 10" );
++    /* msidbFeatureAttributesFollowParent | msidbFeatureAttributesUIDisallowAbsent, high level */
++    add_feature_entry( hdb, "'follow_forced', 'parent', '', '', 2, 200, '', 18" );
++    /* msidbFeatureAttributesFollowParent, level 0 */
++    add_feature_entry( hdb, "'follow_zero', 'parent', '', '', 2, 0, '', 18" );
++
++    /* msidbFeatureAttributesFavorSource */
++    add_feature_entry( hdb, "'srcparent', '', '', '', 2, 1, '', 1" );
++    add_feature_entry( hdb, "'srcfollow', 'srcparent', '', '', 2, 1, '', 2" );
++    add_feature_entry( hdb, "'srcfollow_high', 'srcparent', '', '', 2, 200, '', 2" );
++
++    add_feature_entry( hdb, "'highparent', '', '', '', 2, 200, '', 0" );
++    add_feature_entry( hdb, "'highchild', 'highparent', '', '', 2, 1, '', 0" );
++
++    add_feature_entry( hdb, "'zeroparent', '', '', '', 2, 0, '', 0" );
++    add_feature_entry( hdb, "'zerochild', 'zeroparent', '', '', 2, 1, '', 0" );
++
++    add_feature_entry( hdb, "'grand', '', '', '', 2, 1, '', 0" );
++    add_feature_entry( hdb, "'mid', 'grand', '', '', 2, 1, '', 0" );
++    add_feature_entry( hdb, "'leaf', 'mid', '', '', 2, 1, '', 0" );
++
++    if (addlocal)
++    {
++        sprintf( buf, "'ADDLOCAL', '%s'", addlocal );
++        add_property_entry( hdb, buf );
++    }
++
++    r = package_from_db( hdb, &hpkg );
++    if (r == ERROR_INSTALL_PACKAGE_REJECTED)
++    {
++        skip("Not enough rights to perform tests\n");
++        DeleteFileA( msifile );
++        return 0;
++    }
++    ok( r == ERROR_SUCCESS, "failed to create package %u\n", r );
++
++    MsiSetInternalUI( INSTALLUILEVEL_NONE, NULL );
++
++    r = MsiDoActionA( hpkg, "CostInitialize" );
++    ok( r == ERROR_SUCCESS, "cost init failed %u\n", r );
++    r = MsiDoActionA( hpkg, "FileCost" );
++    ok( r == ERROR_SUCCESS, "file cost failed %u\n", r );
++    r = MsiDoActionA( hpkg, "CostFinalize" );
++    ok( r == ERROR_SUCCESS, "cost finalize failed %u\n", r );
++
++    return hpkg;
++}
++
++static void test_feature_tree_states(void)
++{
++    MSIHANDLE hpkg;
++
++    /* no ADDLOCAL: features are selected by INSTALLLEVEL */
++    if (!(hpkg = create_feature_tree_package( NULL ))) return;
++
++    test_feature_states( __LINE__, hpkg, "parent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "child", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "sibling", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "follow", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    /* a follow-parent feature above INSTALLLEVEL stays absent ... */
++    test_feature_states( __LINE__, hpkg, "follow_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    /* ... unless it also has msidbFeatureAttributesUIDisallowAbsent */
++    test_feature_states( __LINE__, hpkg, "follow_forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "follow_zero", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "srcparent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_SOURCE, FALSE );
++    test_feature_states( __LINE__, hpkg, "srcfollow", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_SOURCE, FALSE );
++    test_feature_states( __LINE__, hpkg, "srcfollow_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "highparent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "highchild", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "zeroparent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "zerochild", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "leaf", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++
++    MsiCloseHandle( hpkg );
++    DeleteFileA( msifile );
++
++    /* ADDLOCAL lists only child features: their parents are installed too */
++    if (!(hpkg = create_feature_tree_package( "child,highchild,zerochild,leaf" ))) return;
++
++    test_feature_states( __LINE__, hpkg, "parent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "child", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "sibling", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    /* not listed, and without msidbFeatureAttributesUIDisallowAbsent: stays absent */
++    test_feature_states( __LINE__, hpkg, "follow", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "follow_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "follow_forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "follow_zero", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "srcparent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "srcfollow", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    /* a parent above INSTALLLEVEL is installed for its listed child */
++    test_feature_states( __LINE__, hpkg, "highparent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "highchild", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    /* a level 0 parent is never installed, and neither is its child */
++    test_feature_states( __LINE__, hpkg, "zeroparent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "zerochild", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "grand", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "mid", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "leaf", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++
++    MsiCloseHandle( hpkg );
++    DeleteFileA( msifile );
++
++    /* ADDLOCAL lists a parent: listed follow-parent children follow it */
++    if (!(hpkg = create_feature_tree_package( "parent,follow_high" ))) return;
++
++    test_feature_states( __LINE__, hpkg, "parent", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "child", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "follow", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_UNKNOWN, FALSE );
++    test_feature_states( __LINE__, hpkg, "follow_high", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++    test_feature_states( __LINE__, hpkg, "follow_forced", ERROR_SUCCESS, INSTALLSTATE_ABSENT, INSTALLSTATE_LOCAL, FALSE );
++
++    MsiCloseHandle( hpkg );
++    DeleteFileA( msifile );
++}
++
+ static void test_installprops(void)
+ {
+     MSIHANDLE hpkg, hdb;
+@@ -9640,6 +9778,7 @@ START_TEST(package)
+     test_appsearch_inilocator();
+     test_appsearch_drlocator();
+     test_featureparents();
++    test_feature_tree_states();
+     test_installprops();
+     test_launchconditions();
+     test_ccpsearch();

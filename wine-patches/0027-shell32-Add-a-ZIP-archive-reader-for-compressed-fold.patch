@@ -1,0 +1,1108 @@
+From 28c15b9b951d8449d6fcd29e09d72e33cfb02e4f Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:20:36 +0100
+Subject: [PATCH 27/36] shell32: Add a ZIP archive reader for compressed
+ folders.
+
+A read-only reader for ZIP archives, as needed to extract them through
+the shell the way zipfldr.dll does on Windows: stored and deflated
+entries (through the bundled zlib), ZIP64, UTF-8 names and archives
+with prepended data. Entry names that are absolute, carry a drive
+letter, contain '..' or other dot-only components, device names or
+invalid characters are never listed nor extracted, and every target
+path is checked to stay below the destination folder.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 91604a5e0057115db25f478e369afd8332fd27d6)
+---
+ dlls/shell32/Makefile.in |   6 +-
+ dlls/shell32/zipfolder.c | 999 +++++++++++++++++++++++++++++++++++++++
+ dlls/shell32/zipfolder.h |  52 ++
+ 3 files changed, 1055 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/shell32/zipfolder.c
+ create mode 100644 dlls/shell32/zipfolder.h
+
+diff --git a/dlls/shell32/Makefile.in b/dlls/shell32/Makefile.in
+index 82b2980..7b05fad 100644
+--- a/dlls/shell32/Makefile.in
++++ b/dlls/shell32/Makefile.in
+@@ -1,7 +1,8 @@
+ EXTRADEFS = -D_SHELL32_
+ MODULE    = shell32.dll
+ IMPORTLIB = shell32
+-IMPORTS   = uuid shlwapi user32 gdi32 advapi32
++IMPORTS   = $(ZLIB_PE_LIBS) uuid shlwapi user32 gdi32 advapi32
++EXTRAINCL = $(ZLIB_PE_CFLAGS)
+ DELAYIMPORTS = ole32 oleaut32 shdocvw version comctl32 comdlg32 gdiplus
+ 
+ VER_PRODUCTVERSION  = 6,0,2900,6242
+@@ -102,4 +103,5 @@ SOURCES = \
+ 	shlview.c \
+ 	shlview_cmenu.c \
+ 	shpolicy.c \
+-	systray.c
++	systray.c \
++	zipfolder.c
+diff --git a/dlls/shell32/zipfolder.c b/dlls/shell32/zipfolder.c
+new file mode 100644
+index 0000000..2c02c66
+--- /dev/null
++++ b/dlls/shell32/zipfolder.c
+@@ -0,0 +1,999 @@
++/*
++ * ZIP archive support for the shell ("Compressed (zipped) Folders")
++ *
++ * Copyright 2026 the Wine project authors (see the file AUTHORS)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * A read-only reader for PKWARE ZIP archives, used to extract archives the way
++ * zipfldr.dll does on Windows. Supported: the "stored" and "deflate" methods,
++ * ZIP64, UTF-8 names (flag bit 11 and the Info-ZIP Unicode Path extra field),
++ * archives with data prepended (self-extractors).
++ * Not supported: encryption, multi-disk archives, other compression methods.
++ *
++ * Entry names are untrusted: names with absolute paths, drive letters, ".."
++ * or other dot-only components, device names or characters that are invalid
++ * in Windows file names are never listed nor extracted.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <zlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winuser.h"
++#include "shellapi.h"
++#include "shlwapi.h"
++
++#include "zipfolder.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(shell);
++
++#define ZIP_SIG_LOCAL       0x04034b50
++#define ZIP_SIG_CENTRAL     0x02014b50
++#define ZIP_SIG_EOCD        0x06054b50
++#define ZIP_SIG_EOCD64      0x06064b50
++#define ZIP_SIG_EOCD64_LOC  0x07064b50
++
++#define ZIP_FLAG_ENCRYPTED  0x0001
++#define ZIP_FLAG_UTF8       0x0800
++
++#define ZIP_METHOD_STORED   0
++#define ZIP_METHOD_DEFLATE  8
++
++#define ZIP_MAX_CD_SIZE     (512u * 1024 * 1024)
++
++struct zip_entry
++{
++    WCHAR *name;    /* '\' separated, no trailing separator; NULL if unsafe */
++    BOOL is_dir;
++    WORD flags;
++    WORD method;
++    WORD mod_time;
++    WORD mod_date;
++    DWORD crc;
++    ULONGLONG comp_size;
++    ULONGLONG uncomp_size;
++    ULONGLONG local_offset;
++};
++
++struct zip_archive
++{
++    HANDLE file;
++    ULONGLONG file_size;
++    struct zip_entry *entries;
++    UINT count;
++};
++
++static inline WORD get_u16(const BYTE *p)
++{
++    return p[0] | (p[1] << 8);
++}
++
++static inline DWORD get_u32(const BYTE *p)
++{
++    return p[0] | (p[1] << 8) | (p[2] << 16) | ((DWORD)p[3] << 24);
++}
++
++static inline ULONGLONG get_u64(const BYTE *p)
++{
++    return get_u32(p) | ((ULONGLONG)get_u32(p + 4) << 32);
++}
++
++static BOOL read_at(struct zip_archive *zip, ULONGLONG offset, void *buffer, DWORD size)
++{
++    LARGE_INTEGER pos;
++    DWORD read;
++
++    if (offset > zip->file_size || size > zip->file_size - offset)
++        return FALSE;
++    pos.QuadPart = offset;
++    if (!SetFilePointerEx(zip->file, pos, NULL, FILE_BEGIN))
++        return FALSE;
++    return ReadFile(zip->file, buffer, size, &read, NULL) && read == size;
++}
++
++static BOOL is_reserved_name(const WCHAR *name, int len)
++{
++    static const WCHAR *reserved[] = { L"CON", L"PRN", L"AUX", L"NUL" };
++    WCHAR base[5];
++    int i, base_len;
++
++    for (base_len = 0; base_len < len && name[base_len] != '.' && name[base_len] != ' '; base_len++)
++        if (base_len >= 4) return FALSE;
++    memcpy(base, name, base_len * sizeof(WCHAR));
++    base[base_len] = 0;
++
++    for (i = 0; i < ARRAY_SIZE(reserved); i++)
++        if (!wcsicmp(base, reserved[i])) return TRUE;
++    if (base_len == 4 && (!wcsnicmp(base, L"COM", 3) || !wcsnicmp(base, L"LPT", 3)) &&
++        base[3] >= '0' && base[3] <= '9')
++        return TRUE;
++    return FALSE;
++}
++
++/* Converts a raw entry name to a safe relative path, or returns NULL. */
++static WCHAR *sanitize_name(WCHAR *name, BOOL *is_dir)
++{
++    WCHAR *p, *component;
++    int len;
++
++    for (p = name; *p; p++)
++        if (*p == '/') *p = '\\';
++
++    len = wcslen(name);
++    if (len && name[len - 1] == '\\')
++    {
++        *is_dir = TRUE;
++        name[--len] = 0;
++    }
++    if (!len || name[0] == '\\')
++        return NULL;
++
++    component = name;
++    for (p = name; ; p++)
++    {
++        if (*p == '\\' || !*p)
++        {
++            int clen = p - component, i;
++            BOOL only_dots = TRUE;
++
++            if (!clen) return NULL;
++            /* Windows strips trailing dots and spaces, so ". ." would become ".." */
++            for (i = 0; i < clen; i++)
++                if (component[i] != '.' && component[i] != ' ') only_dots = FALSE;
++            if (only_dots) return NULL;
++            if (is_reserved_name(component, clen)) return NULL;
++            if (!*p) break;
++            component = p + 1;
++            continue;
++        }
++        if (*p < 0x20 || wcschr(L":*?\"<>|", *p))
++            return NULL;
++    }
++    return name;
++}
++
++static WCHAR *decode_name(const BYTE *raw, WORD len, UINT codepage)
++{
++    WCHAR *name;
++    int wlen;
++
++    wlen = MultiByteToWideChar(codepage, 0, (const char *)raw, len, NULL, 0);
++    if (!(name = malloc((wlen + 1) * sizeof(WCHAR))))
++        return NULL;
++    MultiByteToWideChar(codepage, 0, (const char *)raw, len, name, wlen);
++    name[wlen] = 0;
++    return name;
++}
++
++static BOOL parse_extra(struct zip_entry *entry, const BYTE *extra, WORD extra_len,
++        const BYTE *raw_name, WORD name_len, DWORD comp32, DWORD uncomp32, DWORD offset32,
++        WCHAR **unicode_name)
++{
++    const BYTE *end = extra + extra_len;
++
++    while (end - extra >= 4)
++    {
++        WORD id = get_u16(extra), size = get_u16(extra + 2);
++        const BYTE *data = extra + 4;
++
++        if (size > end - data) break;
++
++        if (id == 0x0001) /* ZIP64 extended information */
++        {
++            const BYTE *p = data, *pend = data + size;
++
++            if (uncomp32 == 0xffffffff)
++            {
++                if (pend - p < 8) return FALSE;
++                entry->uncomp_size = get_u64(p);
++                p += 8;
++            }
++            if (comp32 == 0xffffffff)
++            {
++                if (pend - p < 8) return FALSE;
++                entry->comp_size = get_u64(p);
++                p += 8;
++            }
++            if (offset32 == 0xffffffff)
++            {
++                if (pend - p < 8) return FALSE;
++                entry->local_offset = get_u64(p);
++            }
++        }
++        else if (id == 0x7075 && size >= 5 && data[0] == 1 && !*unicode_name) /* Info-ZIP Unicode Path */
++        {
++            if (get_u32(data + 1) == crc32(0, raw_name, name_len))
++                *unicode_name = decode_name(data + 5, size - 5, CP_UTF8);
++        }
++        extra = data + size;
++    }
++    return TRUE;
++}
++
++static BOOL find_eocd(struct zip_archive *zip, ULONGLONG *eocd_pos, BYTE *eocd)
++{
++    DWORD tail_size = min(zip->file_size, 22 + 0xffff);
++    BYTE *tail;
++    int i;
++
++    if (zip->file_size < 22) return FALSE;
++    if (!(tail = malloc(tail_size))) return FALSE;
++    if (!read_at(zip, zip->file_size - tail_size, tail, tail_size))
++    {
++        free(tail);
++        return FALSE;
++    }
++    for (i = tail_size - 22; i >= 0; i--)
++    {
++        if (get_u32(tail + i) == ZIP_SIG_EOCD)
++        {
++            memcpy(eocd, tail + i, 22);
++            *eocd_pos = zip->file_size - tail_size + i;
++            free(tail);
++            return TRUE;
++        }
++    }
++    free(tail);
++    return FALSE;
++}
++
++static HRESULT parse_central_directory(struct zip_archive *zip)
++{
++    ULONGLONG eocd_pos, cd_offset, cd_size, total, cd_end, shift = 0;
++    BYTE eocd[22], buf[56], *cd, *p;
++    UINT i;
++
++    if (!find_eocd(zip, &eocd_pos, eocd))
++    {
++        WARN("no end of central directory record\n");
++        return HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++    }
++
++    if (get_u16(eocd + 4) != get_u16(eocd + 6))
++    {
++        FIXME("multi-disk archives are not supported\n");
++        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
++    }
++
++    total = get_u16(eocd + 10);
++    cd_size = get_u32(eocd + 12);
++    cd_offset = get_u32(eocd + 16);
++    cd_end = eocd_pos;
++
++    /* ZIP64 end of central directory locator, right before the EOCD record */
++    if (eocd_pos >= 20 && read_at(zip, eocd_pos - 20, buf, 20) && get_u32(buf) == ZIP_SIG_EOCD64_LOC)
++    {
++        ULONGLONG eocd64_pos = get_u64(buf + 8);
++
++        if (read_at(zip, eocd64_pos, buf, 56) && get_u32(buf) == ZIP_SIG_EOCD64)
++        {
++            total = get_u64(buf + 32);
++            cd_size = get_u64(buf + 40);
++            cd_offset = get_u64(buf + 48);
++            cd_end = eocd64_pos;
++        }
++        else
++            WARN("invalid ZIP64 end of central directory record\n");
++    }
++
++    if (cd_size > cd_end || cd_size > ZIP_MAX_CD_SIZE)
++        return HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++
++    /* data prepended to the archive (self-extractor stubs) shifts all offsets;
++     * the unsigned wrap-around makes adding 'shift' work in both directions */
++    if (cd_size && cd_offset + cd_size != cd_end &&
++        (!read_at(zip, cd_offset, buf, 4) || get_u32(buf) != ZIP_SIG_CENTRAL))
++    {
++        shift = cd_end - cd_size - cd_offset;
++        TRACE("central directory shifted by %s\n", wine_dbgstr_longlong(shift));
++        cd_offset = cd_end - cd_size;
++    }
++
++    if (!(cd = malloc(cd_size ? cd_size : 1)))
++        return E_OUTOFMEMORY;
++    if (!read_at(zip, cd_offset, cd, cd_size))
++    {
++        free(cd);
++        return HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++    }
++
++    /* the entry count of the EOCD record wraps around in some archives
++     * with more than 65535 entries; the central directory size is reliable */
++    TRACE("%s entries announced\n", wine_dbgstr_longlong(total));
++    total = cd_size / 46;
++    if (!(zip->entries = calloc(total ? total : 1, sizeof(*zip->entries))))
++    {
++        free(cd);
++        return E_OUTOFMEMORY;
++    }
++
++    for (i = 0, p = cd; i < total; i++)
++    {
++        struct zip_entry *entry = &zip->entries[zip->count];
++        WORD name_len, extra_len, comment_len;
++        DWORD comp32, uncomp32, offset32, ext_attr;
++        WCHAR *name, *unicode_name = NULL;
++
++        if (cd + cd_size - p < 46 || get_u32(p) != ZIP_SIG_CENTRAL)
++        {
++            /* the end of the directory, or a digital signature record */
++            if (cd + cd_size - p >= 4 && get_u32(p) != 0x05054b50)
++                WARN("invalid central directory after %u entries\n", i);
++            break;
++        }
++        name_len = get_u16(p + 28);
++        extra_len = get_u16(p + 30);
++        comment_len = get_u16(p + 32);
++        if (cd + cd_size - p - 46 < (ULONGLONG)name_len + extra_len + comment_len)
++            break;
++
++        entry->flags = get_u16(p + 8);
++        entry->method = get_u16(p + 10);
++        entry->mod_time = get_u16(p + 12);
++        entry->mod_date = get_u16(p + 14);
++        entry->crc = get_u32(p + 16);
++        entry->comp_size = comp32 = get_u32(p + 20);
++        entry->uncomp_size = uncomp32 = get_u32(p + 24);
++        ext_attr = get_u32(p + 38);
++        entry->local_offset = offset32 = get_u32(p + 42);
++
++        if (!parse_extra(entry, p + 46 + name_len, extra_len, p + 46, name_len,
++                comp32, uncomp32, offset32, &unicode_name))
++        {
++            WARN("invalid ZIP64 extra field\n");
++            free(unicode_name);
++            p += 46 + name_len + extra_len + comment_len;
++            continue;
++        }
++        entry->local_offset += shift;
++
++        if (unicode_name)
++            name = unicode_name;
++        else
++            name = decode_name(p + 46, name_len, (entry->flags & ZIP_FLAG_UTF8) ? CP_UTF8 : CP_OEMCP);
++
++        if (name)
++        {
++            /* MS-DOS directory attribute, set by most archivers along with the trailing slash */
++            if ((ext_attr & FILE_ATTRIBUTE_DIRECTORY) && !entry->uncomp_size)
++                entry->is_dir = TRUE;
++            if (!(entry->name = sanitize_name(name, &entry->is_dir)))
++            {
++                WARN("ignoring unsafe entry name %s\n", debugstr_an((const char *)p + 46, name_len));
++                free(name);
++            }
++            else
++                zip->count++;
++        }
++        p += 46 + name_len + extra_len + comment_len;
++    }
++
++    free(cd);
++    TRACE("%u entries\n", zip->count);
++    return S_OK;
++}
++
++HRESULT zip_archive_open(const WCHAR *zip_file, struct zip_archive **ret)
++{
++    struct zip_archive *zip;
++    LARGE_INTEGER size;
++    HRESULT hr;
++
++    TRACE("%s\n", debugstr_w(zip_file));
++
++    *ret = NULL;
++    if (!(zip = calloc(1, sizeof(*zip))))
++        return E_OUTOFMEMORY;
++
++    zip->file = CreateFileW(zip_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (zip->file == INVALID_HANDLE_VALUE)
++    {
++        hr = HRESULT_FROM_WIN32(GetLastError());
++        free(zip);
++        return hr;
++    }
++    if (!GetFileSizeEx(zip->file, &size))
++    {
++        hr = HRESULT_FROM_WIN32(GetLastError());
++        zip_archive_close(zip);
++        return hr;
++    }
++    zip->file_size = size.QuadPart;
++
++    if (FAILED(hr = parse_central_directory(zip)))
++    {
++        zip_archive_close(zip);
++        return hr;
++    }
++    *ret = zip;
++    return S_OK;
++}
++
++void zip_archive_close(struct zip_archive *zip)
++{
++    UINT i;
++
++    if (!zip) return;
++    for (i = 0; i < zip->count; i++)
++        free(zip->entries[i].name);
++    free(zip->entries);
++    CloseHandle(zip->file);
++    free(zip);
++}
++
++/* Returns the part of 'name' below 'dir', or NULL if it is not inside it. */
++static const WCHAR *path_below(const WCHAR *name, const WCHAR *dir)
++{
++    size_t len = wcslen(dir);
++
++    if (!len) return name;
++    if (wcsnicmp(name, dir, len) || name[len] != '\\') return NULL;
++    return name + len + 1;
++}
++
++static WCHAR *normalize_inner(const WCHAR *inner)
++{
++    WCHAR *ret, *p;
++    size_t len;
++
++    while (*inner == '\\' || *inner == '/') inner++;
++    if (!(ret = wcsdup(inner))) return NULL;
++    for (p = ret; *p; p++)
++        if (*p == '/') *p = '\\';
++    len = wcslen(ret);
++    while (len && ret[len - 1] == '\\') ret[--len] = 0;
++    return ret;
++}
++
++HRESULT zip_archive_lookup(struct zip_archive *zip, const WCHAR *inner, BOOL *is_dir)
++{
++    WCHAR *path;
++    UINT i;
++
++    if (!(path = normalize_inner(inner)))
++        return E_OUTOFMEMORY;
++
++    if (!*path)
++    {
++        free(path);
++        *is_dir = TRUE;
++        return S_OK;
++    }
++
++    for (i = 0; i < zip->count; i++)
++    {
++        if (!wcsicmp(zip->entries[i].name, path))
++        {
++            *is_dir = zip->entries[i].is_dir;
++            free(path);
++            return S_OK;
++        }
++    }
++    for (i = 0; i < zip->count; i++)
++    {
++        if (path_below(zip->entries[i].name, path))
++        {
++            *is_dir = TRUE;
++            free(path);
++            return S_OK;
++        }
++    }
++    free(path);
++    return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
++}
++
++void zip_free_children(struct zip_child *children, UINT count)
++{
++    UINT i;
++
++    for (i = 0; i < count; i++)
++        free(children[i].name);
++    free(children);
++}
++
++HRESULT zip_archive_list(struct zip_archive *zip, const WCHAR *dir, struct zip_child **ret, UINT *ret_count)
++{
++    struct zip_child *children = NULL;
++    UINT i, j, count = 0, capacity = 0;
++    WCHAR *path;
++
++    *ret = NULL;
++    *ret_count = 0;
++
++    if (!(path = normalize_inner(dir)))
++        return E_OUTOFMEMORY;
++
++    for (i = 0; i < zip->count; i++)
++    {
++        const WCHAR *rest = path_below(zip->entries[i].name, path), *sep;
++        size_t len;
++        BOOL is_dir;
++
++        if (!rest || !*rest) continue;
++
++        if ((sep = wcschr(rest, '\\')))
++        {
++            len = sep - rest;
++            is_dir = TRUE;
++        }
++        else
++        {
++            len = wcslen(rest);
++            is_dir = zip->entries[i].is_dir;
++        }
++
++        for (j = 0; j < count; j++)
++        {
++            if (wcslen(children[j].name) == len && !wcsnicmp(children[j].name, rest, len))
++            {
++                children[j].is_dir |= is_dir;
++                break;
++            }
++        }
++        if (j < count) continue;
++
++        if (count == capacity)
++        {
++            struct zip_child *new_children;
++
++            capacity = capacity ? capacity * 2 : 16;
++            if (!(new_children = realloc(children, capacity * sizeof(*children))))
++                goto oom;
++            children = new_children;
++        }
++        if (!(children[count].name = malloc((len + 1) * sizeof(WCHAR))))
++            goto oom;
++        memcpy(children[count].name, rest, len * sizeof(WCHAR));
++        children[count].name[len] = 0;
++        children[count].is_dir = is_dir;
++        count++;
++    }
++
++    free(path);
++    *ret = children;
++    *ret_count = count;
++    return S_OK;
++
++oom:
++    free(path);
++    zip_free_children(children, count);
++    return E_OUTOFMEMORY;
++}
++
++static WCHAR *path_combine(const WCHAR *dir, const WCHAR *name)
++{
++    size_t dir_len = wcslen(dir), name_len = wcslen(name);
++    WCHAR *ret;
++
++    if (!(ret = malloc((dir_len + name_len + 2) * sizeof(WCHAR))))
++        return NULL;
++    memcpy(ret, dir, dir_len * sizeof(WCHAR));
++    if (dir_len && dir[dir_len - 1] != '\\' && dir[dir_len - 1] != '/')
++        ret[dir_len++] = '\\';
++    memcpy(ret + dir_len, name, (name_len + 1) * sizeof(WCHAR));
++    return ret;
++}
++
++/* Creates every directory of 'path' that is below 'base'. */
++static BOOL create_directories(const WCHAR *base, WCHAR *path, BOOL last_is_dir)
++{
++    WCHAR *p = path + wcslen(base);
++
++    while (*p == '\\') p++;
++    for (; ; p++)
++    {
++        if (*p == '\\' || (!*p && last_is_dir))
++        {
++            WCHAR c = *p;
++            DWORD attr;
++
++            *p = 0;
++            attr = GetFileAttributesW(path);
++            if (attr == INVALID_FILE_ATTRIBUTES)
++            {
++                if (!CreateDirectoryW(path, NULL))
++                {
++                    *p = c;
++                    return FALSE;
++                }
++            }
++            else if (!(attr & FILE_ATTRIBUTE_DIRECTORY))
++            {
++                *p = c;
++                SetLastError(ERROR_ALREADY_EXISTS);
++                return FALSE;
++            }
++            *p = c;
++        }
++        if (!*p) break;
++    }
++    return TRUE;
++}
++
++static HRESULT write_entry_data(struct zip_archive *zip, const struct zip_entry *entry, HANDLE out)
++{
++    BYTE header[30], *in_buf = NULL, *out_buf = NULL;
++    ULONGLONG data_pos, remaining, written_total = 0;
++    LARGE_INTEGER pos;
++    z_stream stream;
++    BOOL inflating = FALSE;
++    DWORD crc = 0, written;
++    HRESULT hr = S_OK;
++    int ret = Z_OK;
++
++    if (entry->flags & ZIP_FLAG_ENCRYPTED)
++    {
++        FIXME("encrypted entries are not supported\n");
++        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
++    }
++    if (entry->method != ZIP_METHOD_STORED && entry->method != ZIP_METHOD_DEFLATE)
++    {
++        FIXME("compression method %u is not supported\n", entry->method);
++        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
++    }
++    if (!entry->uncomp_size && (!entry->comp_size || entry->method == ZIP_METHOD_STORED))
++        return entry->crc ? HRESULT_FROM_WIN32(ERROR_CRC) : S_OK;
++    if (entry->method == ZIP_METHOD_STORED && entry->comp_size != entry->uncomp_size)
++        return HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++
++    if (!read_at(zip, entry->local_offset, header, sizeof(header)) || get_u32(header) != ZIP_SIG_LOCAL)
++        return HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++    data_pos = entry->local_offset + 30 + get_u16(header + 26) + get_u16(header + 28);
++    if (data_pos > zip->file_size || entry->comp_size > zip->file_size - data_pos)
++        return HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++
++    in_buf = malloc(65536);
++    out_buf = malloc(65536);
++    if (!in_buf || !out_buf)
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++
++    if (entry->method == ZIP_METHOD_DEFLATE)
++    {
++        memset(&stream, 0, sizeof(stream));
++        if (inflateInit2(&stream, -MAX_WBITS) != Z_OK)
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
++        inflating = TRUE;
++    }
++
++    pos.QuadPart = data_pos;
++    if (!SetFilePointerEx(zip->file, pos, NULL, FILE_BEGIN))
++    {
++        hr = HRESULT_FROM_WIN32(GetLastError());
++        goto done;
++    }
++
++    remaining = entry->comp_size;
++    while (remaining || (inflating && ret != Z_STREAM_END))
++    {
++        DWORD chunk = min(remaining, 65536), read;
++
++        if (chunk && (!ReadFile(zip->file, in_buf, chunk, &read, NULL) || read != chunk))
++        {
++            hr = HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++            goto done;
++        }
++        remaining -= chunk;
++
++        if (!inflating)
++        {
++            crc = crc32(crc, in_buf, chunk);
++            if (!WriteFile(out, in_buf, chunk, &written, NULL) || written != chunk)
++            {
++                hr = HRESULT_FROM_WIN32(GetLastError());
++                goto done;
++            }
++            written_total += chunk;
++            continue;
++        }
++
++        stream.next_in = in_buf;
++        stream.avail_in = chunk;
++        do
++        {
++            DWORD produced;
++
++            stream.next_out = out_buf;
++            stream.avail_out = 65536;
++            ret = inflate(&stream, Z_NO_FLUSH);
++            if (ret != Z_OK && ret != Z_STREAM_END && !(ret == Z_BUF_ERROR && !chunk && stream.avail_out))
++            {
++                WARN("inflate failed: %d\n", ret);
++                hr = HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++                goto done;
++            }
++            produced = 65536 - stream.avail_out;
++            if (produced > entry->uncomp_size - written_total)
++            {
++                hr = HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++                goto done;
++            }
++            crc = crc32(crc, out_buf, produced);
++            if (produced && (!WriteFile(out, out_buf, produced, &written, NULL) || written != produced))
++            {
++                hr = HRESULT_FROM_WIN32(GetLastError());
++                goto done;
++            }
++            written_total += produced;
++            if (ret == Z_STREAM_END) break;
++            if (!chunk && !produced)
++            {
++                /* input exhausted without the end of the stream */
++                hr = HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++                goto done;
++            }
++        } while (stream.avail_in || !stream.avail_out);
++    }
++
++    if (written_total != entry->uncomp_size)
++        hr = HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
++    else if (crc != entry->crc)
++    {
++        WARN("CRC mismatch: %08lx, expected %08lx\n", crc, entry->crc);
++        hr = HRESULT_FROM_WIN32(ERROR_CRC);
++    }
++
++done:
++    if (inflating) inflateEnd(&stream);
++    free(in_buf);
++    free(out_buf);
++    return hr;
++}
++
++static void set_entry_time(HANDLE file, const struct zip_entry *entry)
++{
++    FILETIME local, utc;
++
++    if (DosDateTimeToFileTime(entry->mod_date, entry->mod_time, &local) &&
++        LocalFileTimeToFileTime(&local, &utc))
++        SetFileTime(file, NULL, NULL, &utc);
++}
++
++struct extract_context
++{
++    FILEOP_FLAGS flags;
++};
++
++static HRESULT extract_file(struct zip_archive *zip, const struct zip_entry *entry, const WCHAR *target,
++        struct extract_context *ctx)
++{
++    DWORD attr;
++    HANDLE out;
++    HRESULT hr;
++
++    TRACE("%s -> %s\n", debugstr_w(entry->name), debugstr_w(target));
++
++    attr = GetFileAttributesW(target);
++    if (attr != INVALID_FILE_ATTRIBUTES)
++    {
++        if (attr & FILE_ATTRIBUTE_DIRECTORY)
++            return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
++
++        if (!(ctx->flags & FOF_NOCONFIRMATION))
++        {
++            WCHAR text[MAX_PATH + 128];
++            int ret;
++
++            swprintf(text, ARRAY_SIZE(text), L"The file \"%s\" already exists.\n\nDo you want to replace it?",
++                    PathFindFileNameW(target));
++            ret = MessageBoxW(NULL, text, L"Compressed (zipped) Folders",
++                    MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND);
++            if (ret == IDCANCEL) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
++            if (ret != IDYES) return S_FALSE;
++        }
++        if (attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
++            SetFileAttributesW(target, FILE_ATTRIBUTE_NORMAL);
++    }
++
++    out = CreateFileW(target, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (out == INVALID_HANDLE_VALUE)
++        return HRESULT_FROM_WIN32(GetLastError());
++
++    hr = write_entry_data(zip, entry, out);
++    if (SUCCEEDED(hr))
++        set_entry_time(out, entry);
++    CloseHandle(out);
++    if (FAILED(hr))
++        DeleteFileW(target);
++    return hr;
++}
++
++/* Defense in depth: checks that 'target' resolves to a path below 'base'. */
++static BOOL is_below(const WCHAR *base, const WCHAR *target)
++{
++    WCHAR full_base[MAX_PATH * 4], full_target[MAX_PATH * 4];
++    DWORD len;
++
++    len = GetFullPathNameW(base, ARRAY_SIZE(full_base), full_base, NULL);
++    if (!len || len >= ARRAY_SIZE(full_base)) return FALSE;
++    if (!GetFullPathNameW(target, ARRAY_SIZE(full_target), full_target, NULL)) return FALSE;
++    while (len && full_base[len - 1] == '\\') full_base[--len] = 0;
++    return !wcsnicmp(full_base, full_target, len) && full_target[len] == '\\' && full_target[len + 1];
++}
++
++static void show_error(const WCHAR *name, HRESULT hr, FILEOP_FLAGS flags)
++{
++    WCHAR text[MAX_PATH + 512], *msg = NULL;
++
++    if (flags & FOF_NOERRORUI) return;
++
++    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_IGNORE_INSERTS,
++            NULL, HRESULT_FACILITY(hr) == FACILITY_WIN32 ? HRESULT_CODE(hr) : hr, 0, (WCHAR *)&msg, 0, NULL);
++    swprintf(text, ARRAY_SIZE(text), L"Cannot extract \"%s\".\n\n%s", name,
++            msg ? msg : L"The compressed (zipped) folder is invalid.");
++    LocalFree(msg);
++    MessageBoxW(NULL, text, L"Compressed (zipped) Folders", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
++}
++
++HRESULT zip_archive_extract(struct zip_archive *zip, const WCHAR *inner, const WCHAR *dest_dir, FILEOP_FLAGS flags)
++{
++    struct extract_context ctx = { flags };
++    WCHAR *path = NULL, *target = NULL;
++    HRESULT hr, first_error = S_OK;
++    const WCHAR *base_name;
++    BOOL is_dir;
++    UINT i;
++
++    TRACE("%s -> %s, flags %#x\n", debugstr_w(inner), debugstr_w(dest_dir), flags);
++
++    if (flags & FOF_RENAMEONCOLLISION)
++        FIXME("FOF_RENAMEONCOLLISION is not supported\n");
++
++    if (!(path = normalize_inner(inner)))
++        return E_OUTOFMEMORY;
++
++    if (FAILED(hr = zip_archive_lookup(zip, path, &is_dir)))
++        goto done;
++
++    if (!*path)
++    {
++        /* the archive root: extract its contents */
++        if (!(target = wcsdup(dest_dir))) { hr = E_OUTOFMEMORY; goto done; }
++    }
++    else
++    {
++        base_name = wcsrchr(path, '\\');
++        base_name = base_name ? base_name + 1 : path;
++        if (!(target = path_combine(dest_dir, base_name))) { hr = E_OUTOFMEMORY; goto done; }
++        if (!is_below(dest_dir, target))
++        {
++            hr = HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
++            goto done;
++        }
++    }
++
++    if (!is_dir)
++    {
++        for (i = 0; i < zip->count; i++)
++            if (!zip->entries[i].is_dir && !wcsicmp(zip->entries[i].name, path)) break;
++        if (i == zip->count)
++        {
++            hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
++            goto done;
++        }
++        hr = extract_file(zip, &zip->entries[i], target, &ctx);
++        if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED))
++            show_error(path, hr, flags);
++        goto done;
++    }
++
++    if (*path && !CreateDirectoryW(target, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
++    {
++        hr = HRESULT_FROM_WIN32(GetLastError());
++        show_error(path, hr, flags);
++        goto done;
++    }
++
++    hr = S_OK;
++    for (i = 0; i < zip->count; i++)
++    {
++        const struct zip_entry *entry = &zip->entries[i];
++        const WCHAR *rest = path_below(entry->name, path);
++        WCHAR *file;
++
++        if (!rest || !*rest) continue;
++        if (!(file = path_combine(target, rest)))
++        {
++            hr = E_OUTOFMEMORY;
++            break;
++        }
++        if (!is_below(target, file))
++        {
++            WARN("skipping %s, it would be extracted outside of %s\n", debugstr_w(entry->name), debugstr_w(target));
++            free(file);
++            continue;
++        }
++
++        if (!create_directories(target, file, entry->is_dir))
++            hr = HRESULT_FROM_WIN32(GetLastError());
++        else if (!entry->is_dir)
++            hr = extract_file(zip, entry, file, &ctx);
++        free(file);
++
++        if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
++            break;
++        if (FAILED(hr))
++        {
++            WARN("failed to extract %s: %#lx\n", debugstr_w(entry->name), hr);
++            show_error(entry->name, hr, flags);
++            if (SUCCEEDED(first_error)) first_error = hr;
++        }
++        hr = S_OK;
++    }
++    if (SUCCEEDED(hr)) hr = first_error;
++
++done:
++    free(path);
++    free(target);
++    return hr;
++}
++
++static BOOL has_zip_extension(const WCHAR *path)
++{
++    return !wcsicmp(PathFindExtensionW(path), L".zip");
++}
++
++BOOL zip_split_path(const WCHAR *path, WCHAR **zip_file, WCHAR **inner)
++{
++    WCHAR *buf, *sep;
++    DWORD attr;
++
++    *zip_file = *inner = NULL;
++    if (!path || !*path || !(buf = wcsdup(path)))
++        return FALSE;
++
++    for (sep = buf; *sep; sep++)
++        if (*sep == '/') *sep = '\\';
++
++    for (;;)
++    {
++        attr = GetFileAttributesW(buf);
++        if (attr != INVALID_FILE_ATTRIBUTES)
++        {
++            if ((attr & FILE_ATTRIBUTE_DIRECTORY) || !has_zip_extension(buf))
++                break;
++            *zip_file = wcsdup(buf);
++            *inner = normalize_inner(path + wcslen(buf));
++            free(buf);
++            if (!*zip_file || !*inner)
++            {
++                free(*zip_file);
++                free(*inner);
++                *zip_file = *inner = NULL;
++                return FALSE;
++            }
++            return TRUE;
++        }
++        if (!(sep = wcsrchr(buf, '\\')) || sep == buf || sep[-1] == ':' || sep[-1] == '\\')
++            break;
++        *sep = 0;
++    }
++    free(buf);
++    return FALSE;
++}
+diff --git a/dlls/shell32/zipfolder.h b/dlls/shell32/zipfolder.h
+new file mode 100644
+index 0000000..1e2e31d
+--- /dev/null
++++ b/dlls/shell32/zipfolder.h
+@@ -0,0 +1,52 @@
++/*
++ * ZIP archive support for the shell ("Compressed (zipped) Folders")
++ *
++ * Copyright 2026 the Wine project authors (see the file AUTHORS)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_SHELL32_ZIPFOLDER_H
++#define __WINE_SHELL32_ZIPFOLDER_H
++
++struct zip_archive;
++
++struct zip_child
++{
++    WCHAR *name;
++    BOOL is_dir;
++};
++
++/* Splits "C:\dir\archive.zip\sub\file" into the archive's file name and the
++ * path inside it ("sub\file", or "" for the archive root). Returns FALSE if
++ * the path does not lead into an existing .zip file. */
++BOOL zip_split_path(const WCHAR *path, WCHAR **zip_file, WCHAR **inner);
++
++HRESULT zip_archive_open(const WCHAR *zip_file, struct zip_archive **ret);
++void zip_archive_close(struct zip_archive *zip);
++
++/* S_OK if 'inner' names a file or a directory (possibly only implied by the
++ * names of the entries below it) of the archive, "" being the root. */
++HRESULT zip_archive_lookup(struct zip_archive *zip, const WCHAR *inner, BOOL *is_dir);
++
++/* Lists the direct children of the directory 'dir' ("" for the root). */
++HRESULT zip_archive_list(struct zip_archive *zip, const WCHAR *dir, struct zip_child **children, UINT *count);
++void zip_free_children(struct zip_child *children, UINT count);
++
++/* Extracts the file or the directory tree 'inner' into the directory 'dest_dir'.
++ * Honours FOF_NOCONFIRMATION and FOF_NOERRORUI. */
++HRESULT zip_archive_extract(struct zip_archive *zip, const WCHAR *inner, const WCHAR *dest_dir, FILEOP_FLAGS flags);
++
++#endif /* __WINE_SHELL32_ZIPFOLDER_H */

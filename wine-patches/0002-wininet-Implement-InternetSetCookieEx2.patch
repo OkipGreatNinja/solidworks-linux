@@ -1,0 +1,418 @@
+From d97c575226856fdbaab2702ff1b456ab124acd8e Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:11:14 +0100
+Subject: [PATCH 02/36] wininet: Implement InternetSetCookieEx2.
+
+InternetSetCookieEx2 (Windows 10 1803+) sets a cookie described by an
+INTERNET_COOKIE2 structure instead of a Set-Cookie style string and
+returns a Win32 error code, with the resulting InternetCookieState in an
+optional out parameter.
+
+The cookie storage part of set_cookie() is split out into store_cookie()
+so the structured fields (domain, path, expiry, HTTP only) can be stored
+directly without formatting and re-parsing a cookie string.
+
+Applications that hand cookies from an embedded WebView2 to WinINet use
+it; the 3DEXPERIENCE launcher (SOLIDWORKS) crashes right after sign-in
+when the export is missing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 80af02151e7ce7c09247dfdc83eb604346e2e46a)
+---
+ dlls/wininet/cookie.c         | 200 +++++++++++++++++++++++-----------
+ dlls/wininet/tests/internet.c |  81 ++++++++++++++
+ dlls/wininet/wininet.spec     |   1 +
+ include/wininet.h             |  11 ++
+ 4 files changed, 231 insertions(+), 62 deletions(-)
+
+diff --git a/dlls/wininet/cookie.c b/dlls/wininet/cookie.c
+index dd43485..a7c0a5d 100644
+--- a/dlls/wininet/cookie.c
++++ b/dlls/wininet/cookie.c
+@@ -905,21 +905,88 @@ static void substr_skip(substr_t *str, size_t len)
+     str->len -= len;
+ }
+ 
+-DWORD set_cookie(substr_t domain, substr_t path, substr_t name, substr_t data, DWORD flags)
++/* Stores an already parsed cookie. cookie_flags are the cookie's own attributes
++ * (INTERNET_COOKIE_HTTPONLY, ...), flags are the caller's (INTERNET_COOKIE_HTTPONLY
++ * allows replacing an HTTP only cookie). An expiry time in the past deletes the cookie. */
++static DWORD store_cookie(substr_t domain, substr_t path, substr_t name, substr_t value,
++                          FILETIME expiry, DWORD cookie_flags, DWORD flags)
+ {
+     cookie_container_t *container;
+     cookie_t *thisCookie;
++    FILETIME create;
++    BOOL expired = FALSE, update_persistent = FALSE;
++
++    GetSystemTimeAsFileTime(&create);
++
++    if((expiry.dwLowDateTime || expiry.dwHighDateTime) && CompareFileTime(&create, &expiry) > 0) {
++        TRACE("Cookie already expired.\n");
++        expired = TRUE;
++    }
++
++    EnterCriticalSection(&cookie_cs);
++
++    load_persistent_cookie(domain, path);
++
++    container = get_cookie_container(domain, path, !expired);
++    if(!container) {
++        LeaveCriticalSection(&cookie_cs);
++        return COOKIE_STATE_ACCEPT;
++    }
++
++    if(!expiry.dwLowDateTime && !expiry.dwHighDateTime)
++        cookie_flags |= INTERNET_COOKIE_IS_SESSION;
++    else
++        update_persistent = TRUE;
++
++    if ((thisCookie = find_cookie(container, name))) {
++        if ((thisCookie->flags & INTERNET_COOKIE_HTTPONLY) && !(flags & INTERNET_COOKIE_HTTPONLY)) {
++            WARN("An attempt to override httponly cookie\n");
++            SetLastError(ERROR_INVALID_OPERATION);
++            LeaveCriticalSection(&cookie_cs);
++            return COOKIE_STATE_REJECT;
++        }
++
++        if (!(thisCookie->flags & INTERNET_COOKIE_IS_SESSION))
++            update_persistent = TRUE;
++        delete_cookie(thisCookie);
++    }
++
++    TRACE("setting cookie %s=%s for domain %s path %s\n", debugstr_wn(name.str, name.len),
++          debugstr_wn(value.str, value.len), debugstr_w(container->domain->domain),
++          debugstr_wn(container->path.str, container->path.len));
++
++    if (!expired) {
++        cookie_t *new_cookie;
++
++        new_cookie = alloc_cookie(name, value, expiry, create, cookie_flags);
++        if(!new_cookie) {
++            LeaveCriticalSection(&cookie_cs);
++            return COOKIE_STATE_UNKNOWN;
++        }
++
++        add_cookie(container, new_cookie);
++    }
++
++    if (!update_persistent || save_persistent_cookie(container))
++    {
++        LeaveCriticalSection(&cookie_cs);
++        return COOKIE_STATE_ACCEPT;
++    }
++    LeaveCriticalSection(&cookie_cs);
++    return COOKIE_STATE_UNKNOWN;
++}
++
++DWORD set_cookie(substr_t domain, substr_t path, substr_t name, substr_t data, DWORD flags)
++{
+     substr_t value;
+     const WCHAR *end_ptr;
+-    FILETIME expiry, create;
+-    BOOL expired = FALSE, update_persistent = FALSE;
++    FILETIME expiry;
+     DWORD cookie_flags = 0, len;
+ 
+     TRACE("%s %s %s=%s %lx\n", debugstr_wn(domain.str, domain.len), debugstr_wn(path.str, path.len),
+           debugstr_wn(name.str, name.len), debugstr_wn(data.str, data.len), flags);
+ 
+     memset(&expiry,0,sizeof(expiry));
+-    GetSystemTimeAsFileTime(&create);
+ 
+     /* lots of information can be parsed out of the cookie value */
+ 
+@@ -976,14 +1043,8 @@ DWORD set_cookie(substr_t domain, substr_t path, substr_t name, substr_t data, D
+                 memcpy(buf, data.str, data.len*sizeof(WCHAR));
+                 buf[data.len] = 0;
+ 
+-                if (InternetTimeToSystemTimeW(data.str, &st, 0)) {
++                if (InternetTimeToSystemTimeW(data.str, &st, 0))
+                     SystemTimeToFileTime(&st, &expiry);
+-
+-                    if (CompareFileTime(&create,&expiry) > 0) {
+-                        TRACE("Cookie already expired.\n");
+-                        expired = TRUE;
+-                    }
+-                }
+             }
+         }else if(data.len >= (len = ARRAY_SIZE(szSecure)) && !wcsnicmp(data.str, szSecure, len)) {
+             substr_skip(&data, len);
+@@ -1012,57 +1073,7 @@ DWORD set_cookie(substr_t domain, substr_t path, substr_t name, substr_t data, D
+         substr_skip(&data, end_ptr - data.str);
+     }
+ 
+-    EnterCriticalSection(&cookie_cs);
+-
+-    load_persistent_cookie(domain, path);
+-
+-    container = get_cookie_container(domain, path, !expired);
+-    if(!container) {
+-        LeaveCriticalSection(&cookie_cs);
+-        return COOKIE_STATE_ACCEPT;
+-    }
+-
+-    if(!expiry.dwLowDateTime && !expiry.dwHighDateTime)
+-        cookie_flags |= INTERNET_COOKIE_IS_SESSION;
+-    else
+-        update_persistent = TRUE;
+-
+-    if ((thisCookie = find_cookie(container, name))) {
+-        if ((thisCookie->flags & INTERNET_COOKIE_HTTPONLY) && !(flags & INTERNET_COOKIE_HTTPONLY)) {
+-            WARN("An attempt to override httponly cookie\n");
+-            SetLastError(ERROR_INVALID_OPERATION);
+-            LeaveCriticalSection(&cookie_cs);
+-            return COOKIE_STATE_REJECT;
+-        }
+-
+-        if (!(thisCookie->flags & INTERNET_COOKIE_IS_SESSION))
+-            update_persistent = TRUE;
+-        delete_cookie(thisCookie);
+-    }
+-
+-    TRACE("setting cookie %s=%s for domain %s path %s\n", debugstr_wn(name.str, name.len),
+-          debugstr_wn(value.str, value.len), debugstr_w(container->domain->domain),
+-          debugstr_wn(container->path.str, container->path.len));
+-
+-    if (!expired) {
+-        cookie_t *new_cookie;
+-
+-        new_cookie = alloc_cookie(name, value, expiry, create, cookie_flags);
+-        if(!new_cookie) {
+-            LeaveCriticalSection(&cookie_cs);
+-            return COOKIE_STATE_UNKNOWN;
+-        }
+-
+-        add_cookie(container, new_cookie);
+-    }
+-
+-    if (!update_persistent || save_persistent_cookie(container))
+-    {
+-        LeaveCriticalSection(&cookie_cs);
+-        return COOKIE_STATE_ACCEPT;
+-    }
+-    LeaveCriticalSection(&cookie_cs);
+-    return COOKIE_STATE_UNKNOWN;
++    return store_cookie(domain, path, name, value, expiry, cookie_flags, flags);
+ }
+ 
+ /***********************************************************************
+@@ -1110,6 +1121,71 @@ DWORD WINAPI InternetSetCookieExW(LPCWSTR lpszUrl, LPCWSTR lpszCookieName,
+     return set_cookie(host, path, name, data, flags);
+ }
+ 
++/***********************************************************************
++ *           InternetSetCookieEx2 (WININET.@)
++ *
++ * Sets a cookie described by an INTERNET_COOKIE2 structure for the specified
++ * URL. Returns a Win32 error code; the cookie state goes to *state.
++ */
++DWORD WINAPI InternetSetCookieEx2(const WCHAR *url, const INTERNET_COOKIE2 *cookie,
++                                  const WCHAR *p3p_policy, DWORD flags, DWORD *state)
++{
++    substr_t host, path, domain, name, value;
++    FILETIME expiry = {0};
++    DWORD res, cookie_flags;
++
++    TRACE("(%s, %p, %s, %lx, %p)\n", debugstr_w(url), cookie, debugstr_w(p3p_policy), flags, state);
++
++    if (state)
++        *state = COOKIE_STATE_UNKNOWN;
++
++    if (!url || !cookie || !cookie->pwszName)
++        return ERROR_INVALID_PARAMETER;
++
++    TRACE("cookie %s=%s domain %s path %s flags %lx expires %d\n", debugstr_w(cookie->pwszName),
++          debugstr_w(cookie->pwszValue), debugstr_w(cookie->pwszDomain), debugstr_w(cookie->pwszPath),
++          cookie->dwFlags, cookie->fExpiresSet);
++
++    if (flags & ~INTERNET_COOKIE_HTTPONLY)
++        FIXME("flags %lx not supported\n", flags);
++    if (cookie->dwFlags & ~(INTERNET_COOKIE_IS_SECURE | INTERNET_COOKIE_IS_SESSION | INTERNET_COOKIE_HTTPONLY))
++        FIXME("cookie flags %lx not supported\n", cookie->dwFlags);
++
++    if (!cookie_parse_url(url, &host, &path) || !host.len)
++        return ERROR_INVALID_PARAMETER;
++
++    domain = host;
++    if (cookie->pwszDomain && *cookie->pwszDomain)
++    {
++        domain = substrz(cookie->pwszDomain);
++        if (*domain.str == '.')
++            substr_skip(&domain, 1);
++        if ((domain.len != host.len || wcsnicmp(domain.str, host.str, host.len))
++            && !is_domain_legal_for_cookie(domain, host))
++        {
++            WARN("domain %s not allowed for %s\n", debugstr_w(cookie->pwszDomain), debugstr_w(url));
++            return ERROR_INVALID_PARAMETER;
++        }
++    }
++
++    if (cookie->pwszPath && *cookie->pwszPath)
++        path = substrz(cookie->pwszPath);
++
++    if (cookie->fExpiresSet)
++        expiry = cookie->ftExpires;
++
++    name = substrz(cookie->pwszName);
++    value = substrz(cookie->pwszValue ? cookie->pwszValue : L"");
++    cookie_flags = cookie->dwFlags & (INTERNET_COOKIE_IS_SECURE | INTERNET_COOKIE_HTTPONLY);
++
++    /* The cookie is described by the application itself, not by a script, so the
++     * HTTP only attribute is honoured as given and may replace an HTTP only cookie. */
++    res = store_cookie(domain, path, name, value, expiry, cookie_flags, flags | INTERNET_COOKIE_HTTPONLY);
++    if (state)
++        *state = res;
++    return res == COOKIE_STATE_UNKNOWN ? ERROR_INVALID_OPERATION : ERROR_SUCCESS;
++}
++
+ /***********************************************************************
+  *           InternetSetCookieW (WININET.@)
+  *
+diff --git a/dlls/wininet/tests/internet.c b/dlls/wininet/tests/internet.c
+index a5325c0..0ac2ca0 100644
+--- a/dlls/wininet/tests/internet.c
++++ b/dlls/wininet/tests/internet.c
+@@ -48,6 +48,7 @@ static BOOL (WINAPI *pInternetGetCookieExA)(LPCSTR,LPCSTR,LPSTR,LPDWORD,DWORD,LP
+ static BOOL (WINAPI *pInternetGetCookieExW)(LPCWSTR,LPCWSTR,LPWSTR,LPDWORD,DWORD,LPVOID);
+ static BOOL (WINAPI *pInternetGetConnectedStateExA)(LPDWORD,LPSTR,DWORD,DWORD);
+ static BOOL (WINAPI *pInternetGetConnectedStateExW)(LPDWORD,LPWSTR,DWORD,DWORD);
++static DWORD (WINAPI *pInternetSetCookieEx2)(const WCHAR*,const INTERNET_COOKIE2*,const WCHAR*,DWORD,DWORD*);
+ 
+ #ifndef ERROR_WINHTTP_AUTODETECTION_FAILED
+ #define ERROR_WINHTTP_AUTODETECTION_FAILED 12180
+@@ -816,6 +817,84 @@ static void test_cookie_attrs(void)
+ 
+ }
+ 
++static void test_InternetSetCookieEx2(void)
++{
++    INTERNET_COOKIE2 cookie;
++    SYSTEMTIME st;
++    WCHAR buf[256];
++    DWORD size, state, res;
++    BOOL ret;
++
++    if (!pInternetSetCookieEx2)
++    {
++        win_skip("InternetSetCookieEx2 not available\n");
++        return;
++    }
++
++    memset(&cookie, 0, sizeof(cookie));
++    res = pInternetSetCookieEx2(L"http://cookie2.example.com/", NULL, NULL, 0, &state);
++    ok(res == ERROR_INVALID_PARAMETER, "got %lu\n", res);
++    cookie.pwszName = (WCHAR *)L"A";
++    cookie.pwszValue = (WCHAR *)L"b";
++    res = pInternetSetCookieEx2(NULL, &cookie, NULL, 0, &state);
++    ok(res == ERROR_INVALID_PARAMETER, "got %lu\n", res);
++
++    /* session cookie */
++    state = 0xdeadbeef;
++    res = pInternetSetCookieEx2(L"http://cookie2.example.com/dir/page", &cookie, NULL, 0, &state);
++    ok(res == ERROR_SUCCESS, "got %lu\n", res);
++    ok(state == COOKIE_STATE_ACCEPT, "state %lu\n", state);
++
++    size = ARRAY_SIZE(buf);
++    ret = InternetGetCookieW(L"http://cookie2.example.com/dir/x", NULL, buf, &size);
++    ok(ret, "InternetGetCookieW failed: %lu\n", GetLastError());
++    ok(!wcscmp(buf, L"A=b"), "got %s\n", wine_dbgstr_w(buf));
++
++    /* no path given: the URL's directory is used */
++    size = ARRAY_SIZE(buf);
++    ret = InternetGetCookieW(L"http://cookie2.example.com/", NULL, buf, &size);
++    ok(!ret && GetLastError() == ERROR_NO_MORE_ITEMS, "got %d (%lu)\n", ret, GetLastError());
++
++    /* domain and path attributes, HTTP only cookie */
++    cookie.pwszName = (WCHAR *)L"C";
++    cookie.pwszValue = (WCHAR *)L"d";
++    cookie.pwszDomain = (WCHAR *)L".example.com";
++    cookie.pwszPath = (WCHAR *)L"/";
++    cookie.dwFlags = INTERNET_COOKIE_HTTPONLY;
++    res = pInternetSetCookieEx2(L"http://cookie2.example.com/dir/page", &cookie, NULL, 0, &state);
++    ok(res == ERROR_SUCCESS, "got %lu\n", res);
++    ok(state == COOKIE_STATE_ACCEPT, "state %lu\n", state);
++
++    size = ARRAY_SIZE(buf);
++    ret = InternetGetCookieW(L"http://other.example.com/", NULL, buf, &size);
++    ok(!ret && GetLastError() == ERROR_NO_MORE_ITEMS, "got %d (%lu)\n", ret, GetLastError());
++
++    size = ARRAY_SIZE(buf);
++    ret = pInternetGetCookieExW(L"http://other.example.com/", NULL, buf, &size, INTERNET_COOKIE_HTTPONLY, NULL);
++    ok(ret, "InternetGetCookieExW failed: %lu\n", GetLastError());
++    ok(!wcscmp(buf, L"C=d"), "got %s\n", wine_dbgstr_w(buf));
++
++    /* domain that doesn't match the URL */
++    cookie.pwszDomain = (WCHAR *)L"example.org";
++    res = pInternetSetCookieEx2(L"http://cookie2.example.com/", &cookie, NULL, 0, &state);
++    ok(res != ERROR_SUCCESS, "got %lu\n", res);
++
++    /* expiry in the past deletes the cookie */
++    cookie.pwszDomain = (WCHAR *)L"example.com";
++    cookie.dwFlags = INTERNET_COOKIE_HTTPONLY;
++    st.wYear = 2000; st.wMonth = 1; st.wDay = 1; st.wDayOfWeek = 0;
++    st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
++    SystemTimeToFileTime(&st, &cookie.ftExpires);
++    cookie.fExpiresSet = TRUE;
++    res = pInternetSetCookieEx2(L"http://cookie2.example.com/", &cookie, NULL, 0, &state);
++    ok(res == ERROR_SUCCESS, "got %lu\n", res);
++
++    size = ARRAY_SIZE(buf);
++    ret = pInternetGetCookieExW(L"http://other.example.com/", NULL, buf, &size, INTERNET_COOKIE_HTTPONLY, NULL);
++    ok(!ret && GetLastError() == ERROR_NO_MORE_ITEMS, "got %d (%lu) %s\n", ret, GetLastError(),
++       wine_dbgstr_w(buf));
++}
++
+ static void test_cookie_url(void)
+ {
+     char long_url[5000] = "http://long.url.test.com/", *p;
+@@ -2070,6 +2149,7 @@ START_TEST(internet)
+     pInternetGetCookieExW = (void*)GetProcAddress(hdll, "InternetGetCookieExW");
+     pInternetGetConnectedStateExA = (void*)GetProcAddress(hdll, "InternetGetConnectedStateExA");
+     pInternetGetConnectedStateExW = (void*)GetProcAddress(hdll, "InternetGetConnectedStateExW");
++    pInternetSetCookieEx2 = (void*)GetProcAddress(hdll, "InternetSetCookieEx2");
+ 
+     if(!pInternetGetCookieExW) {
+         win_skip("Too old IE (older than 6.0)\n");
+@@ -2084,6 +2164,7 @@ START_TEST(internet)
+     test_complicated_cookie();
+     test_cookie_url();
+     test_cookie_attrs();
++    test_InternetSetCookieEx2();
+     test_version();
+     test_null();
+     test_Option_PerConnectionOption();
+diff --git a/dlls/wininet/wininet.spec b/dlls/wininet/wininet.spec
+index 7ef28d6..21ee40c 100644
+--- a/dlls/wininet/wininet.spec
++++ b/dlls/wininet/wininet.spec
+@@ -183,6 +183,7 @@
+ @ stub InternetSecurityProtocolToStringW
+ @ stub InternetServerPushParse
+ @ stdcall InternetSetCookieA(str str str)
++@ stdcall InternetSetCookieEx2(wstr ptr wstr long ptr)
+ @ stdcall InternetSetCookieExA(str str str long long)
+ @ stdcall InternetSetCookieExW(wstr wstr wstr long long)
+ @ stdcall InternetSetCookieW(wstr wstr wstr)
+diff --git a/include/wininet.h b/include/wininet.h
+index 0537585..90996ca 100644
+--- a/include/wininet.h
++++ b/include/wininet.h
+@@ -1346,6 +1346,17 @@ BOOLAPI InternetGetCookieExA(LPCSTR,LPCSTR,LPSTR,LPDWORD,DWORD,LPVOID);
+ BOOLAPI InternetGetCookieExW(LPCWSTR,LPCWSTR,LPWSTR,LPDWORD,DWORD,LPVOID);
+ #define InternetGetCookieEx WINELIB_NAME_AW(InternetGetCookieEx)
+ 
++typedef struct {
++    PWSTR    pwszName;
++    PWSTR    pwszValue;
++    PWSTR    pwszDomain;
++    PWSTR    pwszPath;
++    DWORD    dwFlags;
++    FILETIME ftExpires;
++    BOOL     fExpiresSet;
++} INTERNET_COOKIE2;
++
++DWORD WINAPI InternetSetCookieEx2(PCWSTR,const INTERNET_COOKIE2*,PCWSTR,DWORD,PDWORD);
+ DWORD WINAPI InternetSetCookieExA(LPCSTR,LPCSTR,LPCSTR,DWORD,DWORD_PTR);
+ DWORD WINAPI InternetSetCookieExW(LPCWSTR,LPCWSTR,LPCWSTR,DWORD,DWORD_PTR);
+ #define InternetSetCookieEx WINELIB_NAME_AW(InternetSetCookieEx)

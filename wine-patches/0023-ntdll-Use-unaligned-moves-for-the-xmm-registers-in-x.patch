@@ -1,0 +1,91 @@
+From 7fe6a621430cf9679a5ec1002bfc1011e3c03234 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:20:39 +0100
+Subject: [PATCH 23/36] ntdll: Use unaligned moves for the xmm registers in
+ x86_64 setjmp/longjmp.
+
+_setjmp/_setjmpex save xmm6-xmm15 into the jump buffer and longjmp
+restores them. With movdqa this faults when the buffer is not 16-byte
+aligned, which happens when the caller entered with a misaligned stack
+and the jump buffer is a local variable. movdqu does the same thing
+without the alignment requirement and costs nothing on aligned data.
+
+The browser engine used by the McMaster-Carr add-in in SOLIDWORKS
+(EO.WebBrowser) calls into the system through a generated thunk that
+leaves the stack 8 bytes off; it works on Windows, but under Wine its
+child processes crashed in setjmp over and over.
+
+(cherry picked from commit 865c6afcfca07648cb8c03be655d85cbf8ac39c5)
+---
+ dlls/ntdll/signal_x86_64.c | 44 +++++++++++++++++++++-----------------
+ 1 file changed, 24 insertions(+), 20 deletions(-)
+
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+index 6d8d364..bed86af 100644
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -968,6 +968,10 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
+ /***********************************************************************
+  *           _setjmp (NTDLL.@)
+  *           _setjmpex (NTDLL.@)
++ *
++ * The xmm registers are saved with unaligned moves: the jump buffer is
++ * usually on the stack, and callers that enter with a misaligned stack
++ * must not crash here.
+  */
+ __ASM_GLOBAL_FUNC( NTDLL__setjmpex,
+                    __ASM_SEH(".seh_endprologue\n\t")
+@@ -986,16 +990,16 @@ __ASM_GLOBAL_FUNC( NTDLL__setjmpex,
+                    "movq %rax,0x50(%rcx)\n\t"      /* jmp_buf->Rip */
+                    "stmxcsr 0x58(%rcx)\n\t"        /* jmp_buf->MxCsr */
+                    "fnstcw 0x5c(%rcx)\n\t"         /* jmp_buf->FpCsr */
+-                   "movdqa %xmm6,0x60(%rcx)\n\t"   /* jmp_buf->Xmm6 */
+-                   "movdqa %xmm7,0x70(%rcx)\n\t"   /* jmp_buf->Xmm7 */
+-                   "movdqa %xmm8,0x80(%rcx)\n\t"   /* jmp_buf->Xmm8 */
+-                   "movdqa %xmm9,0x90(%rcx)\n\t"   /* jmp_buf->Xmm9 */
+-                   "movdqa %xmm10,0xa0(%rcx)\n\t"  /* jmp_buf->Xmm10 */
+-                   "movdqa %xmm11,0xb0(%rcx)\n\t"  /* jmp_buf->Xmm11 */
+-                   "movdqa %xmm12,0xc0(%rcx)\n\t"  /* jmp_buf->Xmm12 */
+-                   "movdqa %xmm13,0xd0(%rcx)\n\t"  /* jmp_buf->Xmm13 */
+-                   "movdqa %xmm14,0xe0(%rcx)\n\t"  /* jmp_buf->Xmm14 */
+-                   "movdqa %xmm15,0xf0(%rcx)\n\t"  /* jmp_buf->Xmm15 */
++                   "movdqu %xmm6,0x60(%rcx)\n\t"   /* jmp_buf->Xmm6 */
++                   "movdqu %xmm7,0x70(%rcx)\n\t"   /* jmp_buf->Xmm7 */
++                   "movdqu %xmm8,0x80(%rcx)\n\t"   /* jmp_buf->Xmm8 */
++                   "movdqu %xmm9,0x90(%rcx)\n\t"   /* jmp_buf->Xmm9 */
++                   "movdqu %xmm10,0xa0(%rcx)\n\t"  /* jmp_buf->Xmm10 */
++                   "movdqu %xmm11,0xb0(%rcx)\n\t"  /* jmp_buf->Xmm11 */
++                   "movdqu %xmm12,0xc0(%rcx)\n\t"  /* jmp_buf->Xmm12 */
++                   "movdqu %xmm13,0xd0(%rcx)\n\t"  /* jmp_buf->Xmm13 */
++                   "movdqu %xmm14,0xe0(%rcx)\n\t"  /* jmp_buf->Xmm14 */
++                   "movdqu %xmm15,0xf0(%rcx)\n\t"  /* jmp_buf->Xmm15 */
+                    "xorq %rax,%rax\n\t"
+                    "retq" )
+ 
+@@ -1016,16 +1020,16 @@ __ASM_GLOBAL_FUNC( longjmp_regs,
+                    "ldmxcsr 0x58(%rcx)\n\t"        /* jmp_buf->MxCsr */
+                    "fnclex\n\t"
+                    "fldcw 0x5c(%rcx)\n\t"          /* jmp_buf->FpCsr */
+-                   "movdqa 0x60(%rcx),%xmm6\n\t"   /* jmp_buf->Xmm6 */
+-                   "movdqa 0x70(%rcx),%xmm7\n\t"   /* jmp_buf->Xmm7 */
+-                   "movdqa 0x80(%rcx),%xmm8\n\t"   /* jmp_buf->Xmm8 */
+-                   "movdqa 0x90(%rcx),%xmm9\n\t"   /* jmp_buf->Xmm9 */
+-                   "movdqa 0xa0(%rcx),%xmm10\n\t"  /* jmp_buf->Xmm10 */
+-                   "movdqa 0xb0(%rcx),%xmm11\n\t"  /* jmp_buf->Xmm11 */
+-                   "movdqa 0xc0(%rcx),%xmm12\n\t"  /* jmp_buf->Xmm12 */
+-                   "movdqa 0xd0(%rcx),%xmm13\n\t"  /* jmp_buf->Xmm13 */
+-                   "movdqa 0xe0(%rcx),%xmm14\n\t"  /* jmp_buf->Xmm14 */
+-                   "movdqa 0xf0(%rcx),%xmm15\n\t"  /* jmp_buf->Xmm15 */
++                   "movdqu 0x60(%rcx),%xmm6\n\t"   /* jmp_buf->Xmm6 */
++                   "movdqu 0x70(%rcx),%xmm7\n\t"   /* jmp_buf->Xmm7 */
++                   "movdqu 0x80(%rcx),%xmm8\n\t"   /* jmp_buf->Xmm8 */
++                   "movdqu 0x90(%rcx),%xmm9\n\t"   /* jmp_buf->Xmm9 */
++                   "movdqu 0xa0(%rcx),%xmm10\n\t"  /* jmp_buf->Xmm10 */
++                   "movdqu 0xb0(%rcx),%xmm11\n\t"  /* jmp_buf->Xmm11 */
++                   "movdqu 0xc0(%rcx),%xmm12\n\t"  /* jmp_buf->Xmm12 */
++                   "movdqu 0xd0(%rcx),%xmm13\n\t"  /* jmp_buf->Xmm13 */
++                   "movdqu 0xe0(%rcx),%xmm14\n\t"  /* jmp_buf->Xmm14 */
++                   "movdqu 0xf0(%rcx),%xmm15\n\t"  /* jmp_buf->Xmm15 */
+                    "movq 0x10(%rcx),%rsp\n\t"      /* jmp_buf->Rsp */
+                    "jmp *%rdx" )
+ 

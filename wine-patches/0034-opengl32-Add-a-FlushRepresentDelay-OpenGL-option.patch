@@ -1,0 +1,200 @@
+From abe5d638717bcdeea421e76baa19f67e03192fbb Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:25:45 +0100
+Subject: [PATCH 34/36] opengl32: Add a FlushRepresentDelay OpenGL option.
+
+SOLIDWORKS presents its 3D view by drawing into the front buffer and
+calling glFlush or glFinish. On an NVIDIA GPU (PRIME render offload),
+whose GLX lacks GLX_OML_sync_control, the window could keep showing the
+image from before a present until the next one. A full redraw presents
+several times, but the FeatureManager hover highlight is presented once,
+so it stayed invisible.
+
+With HKCU\Software\Wine\OpenGL or
+HKCU\Software\Wine\AppDefaults\<app.exe>\OpenGL "FlushRepresentDelay"
+set to a number of milliseconds (at most 1000; 0, the default, turns it
+off), a glFlush or glFinish that presents the front buffer of a window
+arms a timer on that window, keyed by the GL context. When it fires,
+from the window thread's message loop, the front buffer is presented
+once more, with the context made current on the window if needed and
+its draw buffers kept. Later presents restart the timer, so it fires
+once after they stop.
+
+glFlush and glFinish become manual PE-side thunks for this; thunks.c is
+updated as make_opengl would generate it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 2f13512766b43c404427a1380e6206de3a9a5ffb)
+---
+ dlls/opengl32/make_opengl |   2 +
+ dlls/opengl32/thunks.c    |  18 ------
+ dlls/opengl32/wgl.c       | 114 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 116 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/opengl32/make_opengl b/dlls/opengl32/make_opengl
+index 14efd49..04688ee 100755
+--- a/dlls/opengl32/make_opengl
++++ b/dlls/opengl32/make_opengl
+@@ -163,6 +163,8 @@ my %manual_win_thunks =
+      "glCreateSyncFromCLeventARB" => 1,
+      "glDeleteSync" => 1,
+      "glFenceSync" => 1,
++     "glFinish" => 1,
++     "glFlush" => 1,
+      "glGetString" => 1,
+      "glGetStringi" => 1,
+      "glImportSyncEXT" => 1,
+diff --git a/dlls/opengl32/thunks.c b/dlls/opengl32/thunks.c
+index 8efe93e..c1ccacc 100644
+--- a/dlls/opengl32/thunks.c
++++ b/dlls/opengl32/thunks.c
+@@ -841,24 +841,6 @@ void WINAPI glFeedbackBuffer( GLsizei size, GLenum type, GLfloat *buffer )
+     set_context_attribute( -1 /* unsupported */, NULL, 0 );
+ }
+ 
+-void WINAPI glFinish(void)
+-{
+-    struct glFinish_params args = { .teb = NtCurrentTeb() };
+-    NTSTATUS status;
+-    TRACE( "\n" );
+-    if ((status = UNIX_CALL( glFinish, &args ))) WARN( "glFinish returned %#lx\n", status );
+-    set_context_attribute( -1 /* unsupported */, NULL, 0 );
+-}
+-
+-void WINAPI glFlush(void)
+-{
+-    struct glFlush_params args = { .teb = NtCurrentTeb() };
+-    NTSTATUS status;
+-    TRACE( "\n" );
+-    if ((status = UNIX_CALL( glFlush, &args ))) WARN( "glFlush returned %#lx\n", status );
+-    set_context_attribute( -1 /* unsupported */, NULL, 0 );
+-}
+-
+ void WINAPI glFogf( GLenum pname, GLfloat param )
+ {
+     struct glFogf_params args = { .teb = NtCurrentTeb(), .pname = pname, .param = param };
+diff --git a/dlls/opengl32/wgl.c b/dlls/opengl32/wgl.c
+index 4114201..8b5a68e 100644
+--- a/dlls/opengl32/wgl.c
++++ b/dlls/opengl32/wgl.c
+@@ -2187,6 +2187,120 @@ static BOOL use_choose_pixel_format_fallback(void)
+     return ReadNoFence( &enabled );
+ }
+ 
++static void flush_context( BOOL finish )
++{
++    NTSTATUS status;
++
++    if (finish)
++    {
++        struct glFinish_params args = { .teb = NtCurrentTeb() };
++        if ((status = UNIX_CALL( glFinish, &args ))) WARN( "glFinish returned %#lx\n", status );
++    }
++    else
++    {
++        struct glFlush_params args = { .teb = NtCurrentTeb() };
++        if ((status = UNIX_CALL( glFlush, &args ))) WARN( "glFlush returned %#lx\n", status );
++    }
++    set_context_attribute( -1 /* unsupported */, NULL, 0 );
++}
++
++static UINT get_flush_represent_delay(void)
++{
++    static LONG delay = -1;
++    WCHAR buffer[16];
++
++    /* @@ Wine registry key: HKCU\Software\Wine\OpenGL "FlushRepresentDelay" (also per application) */
++    if (ReadNoFence( &delay ) < 0)
++    {
++        LONG value = 0;
++        if (get_opengl_option( L"FlushRepresentDelay", buffer, sizeof(buffer) ))
++            value = min( wcstoul( buffer, NULL, 10 ), 1000 );
++        InterlockedExchange( &delay, value );
++    }
++    return ReadNoFence( &delay );
++}
++
++static BOOL is_front_draw_buffer( GLint buffer )
++{
++    return buffer == GL_FRONT || buffer == GL_FRONT_LEFT;
++}
++
++static void CALLBACK flush_represent_timer( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
++{
++    HGLRC context = (HGLRC)id, prev_context = wglGetCurrentContext();
++    HDC prev_dc = wglGetCurrentDC(), dc = 0;
++    GLint buffer = GL_NONE, buffer1 = GL_NONE;
++
++    KillTimer( hwnd, id );
++
++    if (context != prev_context || WindowFromDC( prev_dc ) != hwnd)
++    {
++        if (!(dc = GetDC( hwnd ))) return;
++        if (!wglMakeCurrent( dc, context ))
++        {
++            ReleaseDC( hwnd, dc );
++            return;
++        }
++    }
++
++    TRACE( "presenting %p front buffer again for context %p\n", hwnd, context );
++
++    /* present the front buffer once more, keeping the context draw buffers */
++    glGetIntegerv( GL_DRAW_BUFFER, &buffer );
++    if (is_front_draw_buffer( buffer )) flush_context( FALSE );
++    else if (buffer == GL_BACK || buffer == GL_BACK_LEFT)
++    {
++        glGetIntegerv( GL_DRAW_BUFFER1, &buffer1 );
++        if (buffer1 == GL_NONE)
++        {
++            glDrawBuffer( GL_FRONT );
++            flush_context( FALSE );
++            glDrawBuffer( buffer );
++        }
++    }
++
++    if (dc)
++    {
++        wglMakeCurrent( prev_context ? prev_dc : NULL, prev_context );
++        ReleaseDC( hwnd, dc );
++    }
++}
++
++static void flush_and_represent( BOOL finish )
++{
++    UINT delay = get_flush_represent_delay();
++    GLint buffer = GL_NONE;
++    HGLRC context = 0;
++    HWND hwnd;
++
++    if (delay && (context = wglGetCurrentContext())) glGetIntegerv( GL_DRAW_BUFFER, &buffer );
++    flush_context( finish );
++    if (!is_front_draw_buffer( buffer )) return;
++
++    /* Without GLX_OML_sync_control, the host may show a front buffer present only after the next one.
++     * Present the window again after a delay, from the window thread, once the presents have stopped. */
++    if ((hwnd = WindowFromDC( wglGetCurrentDC() )))
++        SetTimer( hwnd, (UINT_PTR)context, delay, flush_represent_timer );
++}
++
++/***********************************************************************
++ *		glFinish (OPENGL32.@)
++ */
++void WINAPI glFinish(void)
++{
++    TRACE( "\n" );
++    flush_and_represent( TRUE );
++}
++
++/***********************************************************************
++ *		glFlush (OPENGL32.@)
++ */
++void WINAPI glFlush(void)
++{
++    TRACE( "\n" );
++    flush_and_represent( FALSE );
++}
++
+ /***********************************************************************
+  *		wglChoosePixelFormatARB (OPENGL32.@)
+  */

@@ -1,0 +1,58 @@
+From 86d62fc481ed55a31ad833dbacd82c32890547f8 Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:40:51 +0100
+Subject: [PATCH 36/36] shell32: Fix extraction of deflated entries from ZIP
+ archives.
+
+Wine's bundled zlib is built with Z_SOLO, which has no default
+allocator: inflateInit2() failed without zalloc/zfree, so every
+deflated entry failed with E_OUTOFMEMORY. The test archive stores its
+top-level file uncompressed, which is why only files in subfolders
+seemed to be affected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/shell32/zipfolder.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/dlls/shell32/zipfolder.c b/dlls/shell32/zipfolder.c
+index 2c02c66..9ec137a 100644
+--- a/dlls/shell32/zipfolder.c
++++ b/dlls/shell32/zipfolder.c
+@@ -631,6 +631,9 @@ static BOOL create_directories(const WCHAR *base, WCHAR *path, BOOL last_is_dir)
+     return TRUE;
+ }
+ 
++static voidpf zip_zalloc(voidpf opaque, uInt items, uInt size);
++static void zip_zfree(voidpf opaque, voidpf address);
++
+ static HRESULT write_entry_data(struct zip_archive *zip, const struct zip_entry *entry, HANDLE out)
+ {
+     BYTE header[30], *in_buf = NULL, *out_buf = NULL;
+@@ -674,6 +677,8 @@ static HRESULT write_entry_data(struct zip_archive *zip, const struct zip_entry
+     if (entry->method == ZIP_METHOD_DEFLATE)
+     {
+         memset(&stream, 0, sizeof(stream));
++        stream.zalloc = zip_zalloc;
++        stream.zfree = zip_zfree;
+         if (inflateInit2(&stream, -MAX_WBITS) != Z_OK)
+         {
+             hr = E_OUTOFMEMORY;
+@@ -766,6 +771,17 @@ done:
+     return hr;
+ }
+ 
++/* Wine's bundled zlib is built with Z_SOLO, which has no default allocator */
++static voidpf zip_zalloc(voidpf opaque, uInt items, uInt size)
++{
++    return calloc(items, size);
++}
++
++static void zip_zfree(voidpf opaque, voidpf address)
++{
++    free(address);
++}
++
+ static void set_entry_time(HANDLE file, const struct zip_entry *entry)
+ {
+     FILETIME local, utc;

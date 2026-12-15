@@ -1,0 +1,62 @@
+From 745ee76b5b51c0daa2318ff5dfd2b4bbaae97f6b Mon Sep 17 00:00:00 2001
+From: build <build@local>
+Date: Mon, 14 Dec 2026 17:13:00 +0100
+Subject: [PATCH 11/36] kernelbase: Map FILE_MAP_EXECUTE to SECTION_MAP_EXECUTE
+ in OpenFileMapping.
+
+FILE_MAP_EXECUTE has the value of SECTION_MAP_EXECUTE_EXPLICIT (0x20),
+but in OpenFileMapping it asks for the right to map executable views,
+i.e. SECTION_MAP_EXECUTE (0x8). Windows' kernel32 translates it (as
+ReactOS does too); Wine passed it to NtOpenSection unchanged, so a
+later MapViewOfFile(FILE_MAP_EXECUTE | ...) on the handle failed with
+access denied.
+
+The EO.WebEngine browser in the McMaster-Carr SOLIDWORKS add-in loads
+code into its helper process through such a view; the helper quit
+("Child process exited unexpectedly") and the task pane stayed blank.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b3fd899164da860e82c6ceef230b93c1fe2f9583)
+---
+ dlls/kernelbase/sync.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/kernelbase/sync.c b/dlls/kernelbase/sync.c
+index 94f846e..04f4781 100644
+--- a/dlls/kernelbase/sync.c
++++ b/dlls/kernelbase/sync.c
+@@ -1131,6 +1131,16 @@ HANDLE WINAPI DECLSPEC_HOTPATCH CreateFileMappingFromApp( HANDLE file, LPSECURIT
+     return CreateFileMappingW( file, sa, protect, size << 32, size, name );
+ }
+ 
++/* FILE_MAP_EXECUTE has the value of SECTION_MAP_EXECUTE_EXPLICIT, but when opening
++ * a mapping it asks for the right to map executable views, i.e. SECTION_MAP_EXECUTE */
++static DWORD file_map_to_section_access( DWORD access )
++{
++    if (access == FILE_MAP_COPY) return SECTION_MAP_READ;
++    if (access & FILE_MAP_EXECUTE) access = (access & ~FILE_MAP_EXECUTE) | SECTION_MAP_EXECUTE;
++    return access;
++}
++
++
+ /***********************************************************************
+  *             OpenFileMappingW   (kernelbase.@)
+  */
+@@ -1142,7 +1152,7 @@ HANDLE WINAPI DECLSPEC_HOTPATCH OpenFileMappingW( DWORD access, BOOL inherit, LP
+ 
+     if (!get_open_object_attributes( &attr, &nameW, inherit, name )) return 0;
+ 
+-    if (access == FILE_MAP_COPY) access = SECTION_MAP_READ;
++    access = file_map_to_section_access( access );
+ 
+     if (!is_version_nt())
+     {
+@@ -1166,7 +1176,7 @@ HANDLE WINAPI DECLSPEC_HOTPATCH OpenFileMappingFromApp( ULONG access, BOOL inher
+ 
+     if (!get_open_object_attributes( &attr, &nameW, inherit, name )) return 0;
+ 
+-    if (access == FILE_MAP_COPY) access = SECTION_MAP_READ;
++    access = file_map_to_section_access( access );
+ 
+     if (!set_ntstatus( NtOpenSection( &ret, access, &attr ))) return 0;
+     return ret;
