@@ -218,7 +218,7 @@ swl diagnose                  # versions, GPU, prefix state and recent log lines
 <h2>Troubleshooting</h2>
 <details open>
   <summary>The platform page offers to install SOLIDWORKS again</summary>
-  <p>The Launcher wasn't running when the page loaded, usually just after a reboot. Close the browser and run <code>swl browser</code> again: it waits for the Launcher first. If it still happens, check that <code>ss -ltn | grep 20250</code> shows the Launcher listening, and run <code>swl diagnose</code>.</p>
+  <p>The Launcher wasn't running when the page checked, usually just after a reboot. <code>swl browser</code> waits for the Launcher before opening the page, and while the window is open it starts Wine again if Wine has stopped by itself (each restart is logged in <code>~/.local/state/solidworks-linux/logs/launcher-watch.log</code>). Reload the page after a few seconds. If it still happens, check that <code>ss -ltn | grep 20250</code> shows the Launcher listening, and run <code>swl diagnose</code>.</p>
 </details>
 <details>
   <summary>SOLIDWORKS doesn't start, or a previous one hangs</summary>

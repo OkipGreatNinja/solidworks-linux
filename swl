@@ -525,6 +525,23 @@ write_webview2_reg() { # app-dir version
     printf '[%s\\ClientState\\%s]\n"EBWebView"="%s\\\\%s"\n\n' "$k" "$WV2_GUID" "$esc_app" "$2"
 }
 
+# While process $1 (the browser) runs, restart this prefix's Wine (and with it the
+# Launcher service) if it has stopped. Each restart is logged with the time.
+launcher_watch() {
+    local bpid=$1 log
+    log="$LOG_DIR/launcher-watch.log"
+    mkdir -p "$LOG_DIR"
+    while kill -0 "$bpid" 2>/dev/null; do
+        sleep 5
+        kill -0 "$bpid" 2>/dev/null || break
+        if ! prefix_server_running; then
+            printf '%s Wine had stopped; starting it again\n' "$(date '+%F %T')" >> "$log"
+            warn "Wine stopped by itself; starting the 3DEXPERIENCE Launcher again (reload the page in a moment)"
+            wine wineboot >/dev/null 2>&1 < /dev/null || printf '%s wineboot failed\n' "$(date '+%F %T')" >> "$log"
+        fi
+    done
+}
+
 # The platform hides SOLIDWORKS from Linux browsers. This opens a separate Chromium
 # profile whose pages see Windows (user agent, navigator.platform, client hints).
 # The DevTools port listens on 127.0.0.1 only, and only while this window is open.
@@ -574,9 +591,17 @@ cmd_browser() {
         --no-first-run --no-default-browser-check \
         --disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessForNavigations \
         "$url" >/dev/null 2>&1 &
-    local bpid=$!
+    local bpid=$! wpid=""
+    # Wine has been seen to shut down by itself shortly after the first start after
+    # a reboot, taking the Launcher with it; the page then offers to install SOLIDWORKS
+    # again. While this window is open, start it again if that happens.
+    if prefix_exists; then
+        launcher_watch "$bpid" &
+        wpid=$!
+    fi
     python3 -I "$SWL_DIR/tools/win-browser.py" "$port" || warn "the Windows override stopped early"
     wait "$bpid" 2>/dev/null || true
+    [[ -n "$wpid" ]] && { kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; } || true
     msg "Browser closed. If you downloaded the Launcher: swl launcher ~/Downloads/<file>.msi"
 }
 
